@@ -145,10 +145,14 @@ global_config = {
     "fl_poisoning_enabled": True,
     "fl_poison_optimizer": "adam",
     # Optional; default is 0.1:
-    "fl_malicious_fraction": 0.1,
+    "fl_malicious_fraction": 0.4,
     "fl_poison_local_steps": 10,
-    "fl_poison_start_round": 51,
-    "fl_poison_learning_rate": 1e-2,
+    "fl_poison_start_round": 1,
+    "fl_poison_learning_rate": 1e-3,
+
+    "fl_poison_forecasting_loss_weight": 0.0,  # temporarily optimize only the property loss
+    "fl_poison_update_fraction": 0.01,  # fixed top 1% of upstream property-gradient coordinates
+    "fl_poison_benign_remainder": True,  # previous-round mean honest delta outside the mask
 }
 
 attack_config = [

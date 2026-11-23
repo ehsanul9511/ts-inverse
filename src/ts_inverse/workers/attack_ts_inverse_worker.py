@@ -46,6 +46,7 @@ from ts_inverse.datahandler import (
     get_ett_client_datasets,
 )
 from .forecasting_worker import evaluate_model
+from pi_eval import property_inference
 
 ETT_DATASETS = ["ETTh1", "ETTh2", "ETTm1", "ETTm2"]
 
@@ -443,7 +444,9 @@ class AttackTSInverseWorker(Worker):
             self._parallel_attacks = False
 
         if direct:
-            self._save_client_property_inference_report(config)
+            _, self.client_property_inference_results = property_inference.save_client_property_inference_report(
+                config, self.poison_feasibility_results, self._property_inference_rows,
+                reconstruction_run_dir=getattr(self, "_reconstruction_run_dir", None), log=self._print_batch)
             if config.get("attack_mode") != "both":
                 model.eval()
                 return
@@ -718,8 +721,6 @@ class AttackTSInverseWorker(Worker):
 
     def poisoning_assisted_property_inference(self, model, config, batch_number, original_dy_dx, batch_inputs, batch_targets):
         """Decode recorded client gradients; client data is used only for evaluation/identity checks."""
-        from pi_eval.property_inference import run_fractions
-
         if not self._uses_direct_property_inference(config):
             raise ValueError("Select attack_mode='poisoning_assisted_property_inference'.")
         preparation = getattr(self, "poison_feasibility_results", None)
@@ -731,182 +732,9 @@ class AttackTSInverseWorker(Worker):
             raise ValueError(f"Unsupported poison strategy {strategy!r}.")
         if config.get("poison_strategy", strategy) != strategy:
             raise ValueError("Poison strategy differs from the prepared model.")
-        return self._evaluate_property_observation(
+        return property_inference.evaluate_property_observation(
             model, design, preparation["constant_property_baseline"], batch_number, original_dy_dx,
-            batch_inputs, batch_targets, self.all_batch_input_marks[batch_number], self.all_batch_target_marks[batch_number])
-
-    def _evaluate_property_observation(self, model, design, baseline, batch_number, original_dy_dx,
-                                       batch_inputs, batch_targets, input_marks, target_marks):
-        """Read-only decoding and analytical verification of an ordinary observed MSE gradient."""
-        from pi_eval.property_inference import run_fractions
-        strategy = design.get("strategy", "constant_bias")
-        coordinates = design.get("coordinates", [design.get("coordinate")])
-        names = [name for name, p in model.named_parameters() if p.requires_grad]
-        name = design["weight_name"]
-        if names != design["parameter_names"] or len(original_dy_dx) != len(names):
-            raise ValueError("Recorded gradient ordering does not match poisoned-model parameters.")
-        gradient = original_dy_dx[names.index(name)]
-        weight = dict(model.named_parameters())[name]
-        if gradient is None or gradient.shape != weight.shape or not torch.isfinite(gradient).all():
-            raise ValueError(f"Missing, incompatible or non-finite recorded gradient for {name}.")
-        K = 1 if design["features"] == "MS" else len(design["channels"])
-        # The attack observation is only these recorded scalars. No client data,
-        # recomputed gradient or ground-truth label enters this decoding step.
-        scalars = np.array([gradient[k, j].item() for k, j in coordinates])
-        if strategy == "constant_bias":
-            individual = K * scalars / (2 * design["C"])
-        else:
-            individual = (scalars - design["beta"]) / design["alpha"]
-        estimate = float(individual.mean())
-
-        projection = dict(model.named_modules())[name.rsplit('.', 1)[0]]
-        captured = []
-        handle = projection.register_forward_pre_hook(lambda module, args: captured.append(args[0]))
-        was_training = model.training
-        try:
-            model.eval()
-            with torch.no_grad():
-                x = batch_inputs.to(device=weight.device, dtype=weight.dtype)
-                y = batch_targets.to(device=weight.device, dtype=weight.dtype)
-                horizon, history = design["pred_len"], design["label_len"]
-                decoder = torch.cat([x[:, x.shape[1] - history:], x.new_zeros(len(x), horizon, x.shape[2])], dim=1)
-                output = model(x, input_marks.to(weight.device), decoder,
-                               target_marks.to(weight.device))
-                output = output[0] if isinstance(output, (tuple, list)) else output
-                if len(captured) != 1:
-                    raise ValueError("Expected one final projection invocation for client evaluation.")
-                hidden = captured[0][:, -horizon:]
-                raw = output[:, -horizon:]
-                if not torch.allclose(raw, F.linear(captured[0], projection.weight, projection.bias)[:, -horizon:], rtol=1e-5, atol=1e-6):
-                    raise ValueError("Client forecast is not the raw final linear projection.")
-                output = raw[..., -1:] if design["features"] == "MS" else raw
-                if output.shape != y.shape:
-                    raise ValueError("Recorded targets do not match client forecast loss slicing.")
-                values = x[..., design["property_channel"]]
-                if design["threshold_units"] == "physical" and design["scale"]:
-                    c = design["property_channel"]
-                    values = values * design["scaler_scale"][c] + design["scaler_mean"][c]
-                if not torch.isfinite(values).all():
-                    raise ValueError("Non-finite client property inputs.")
-                phi = run_fractions((values > design["threshold"]).cpu().numpy(), design["duration"])
-                truth = float(phi.mean())
-                details = []
-                for q, (k, j) in enumerate(coordinates):
-                    ell = 0 if design["features"] == "MS" else k
-                    h = hidden[..., j]
-                    raw_analytic = ((2.0 / K) * ((output[..., ell] - y[..., ell]) * h).mean(dim=1)).mean().item()
-                    if strategy == "constant_bias":
-                        if torch.count_nonzero(projection.weight[k]).item() or projection.bias[k].item() != projection.bias.new_tensor(design["C"]).item():
-                            raise ValueError("Client model does not retain the constant-bias measurement row.")
-                        analytic = K * raw_analytic / (2 * design["C"])
-                    else:
-                        analytic = (raw_analytic - design["beta"]) / design["alpha"]
-                    if not np.isclose(scalars[q], raw_analytic, rtol=1e-4, atol=1e-5) or not np.isclose(individual[q], analytic, rtol=1e-4, atol=1e-5):
-                        raise ValueError(f"Recorded client gradient identity failed at [{k}, {j}] in batch {batch_number}; check model state, data and defenses.")
-                    detail = {"coordinate": [k, j], "gradient_scalar": float(scalars[q]),
-                              "estimate": float(individual[q]), "raw_analytic_gradient": raw_analytic,
-                              "analytic_measurement": analytic, "feature_average": h.mean().item(),
-                              "raw_identity_error": abs(float(scalars[q]) - raw_analytic),
-                              "identity_error": abs(float(individual[q]) - analytic),
-                              "signed_error": float(individual[q]) - truth}
-                    if strategy == "constant_bias":
-                        detail["target_correction"] = (y[..., ell] * h).mean().item() / design["C"]
-                    details.append(detail)
-        finally:
-            handle.remove()
-            model.train(was_training)
-        row = {"batch": batch_number, "batch_size": len(batch_inputs), "estimate": estimate,
-               "true_property": truth, "per_window_true_property": phi.tolist(),
-               "signed_error": estimate - truth, "absolute_error": abs(estimate - truth),
-               "constant_error": abs(baseline - truth),
-               "measurements": details,
-               "identity_error": max(d["identity_error"] for d in details)}
-        if len(coordinates) > 1:
-            row.update({"coordinates": coordinates, "gradient_scalars": scalars.tolist(),
-                        "individual_estimates": individual.tolist()})
-        else:
-            row["gradient_scalar"] = float(scalars[0])
-        self._print_batch(f"Client property batch {batch_number}: original={truth:.6f}, estimate={estimate:.6f}, "
-                          f"absolute error={row['absolute_error']:.6f}, measurements={individual.tolist()}")
-        return row
-
-    def _save_client_property_inference_report(self, config):
-        preparation = self.poison_feasibility_results
-        design = preparation["design"]
-        coordinates = design.get("coordinates", [design.get("coordinate")])
-        rows = [self._property_inference_rows[k] for k in sorted(self._property_inference_rows)]
-        report = {"evaluation": "recorded_client_gradients", "design": design, "config": config,
-                  "constant_property_baseline": preparation["constant_property_baseline"], "results": []}
-        for size in sorted({row["batch_size"] for row in rows}):
-            batch_rows = [row for row in rows if row["batch_size"] == size]
-            errors = np.array([row["signed_error"] for row in batch_rows])
-            result = {"batch_size": size, "batches": len(batch_rows), "rows": batch_rows,
-                      "mae": float(np.abs(errors).mean()), "rmse": float(np.sqrt(np.square(errors).mean())),
-                      "bias": float(errors.mean()),
-                      "constant_mae": float(np.mean([row["constant_error"] for row in batch_rows]))}
-            if len(coordinates) > 1:
-                errors_by_coordinate = np.array([[d["signed_error"] for d in row["measurements"]] for row in batch_rows])
-                result["coordinate_summary"] = [
-                    {"coordinate": q, "mae": float(np.abs(errors_by_coordinate[:, i]).mean()),
-                     "rmse": float(np.sqrt(np.square(errors_by_coordinate[:, i]).mean())),
-                     "bias": float(errors_by_coordinate[:, i].mean())} for i, q in enumerate(coordinates)]
-                result["coordinate_summary"].append({"coordinate": "ensemble", **{key: result[key] for key in ['mae', 'rmse', 'bias']}})
-                matrix = [[None for _ in coordinates] for _ in coordinates]
-                for i in range(len(coordinates)):
-                    for j in range(len(coordinates)):
-                        if len(batch_rows) > 1 and np.ptp(errors_by_coordinate[:, i]) > 0 and np.ptp(errors_by_coordinate[:, j]) > 0:
-                            value = float(np.corrcoef(errors_by_coordinate[:, i], errors_by_coordinate[:, j])[0, 1])
-                            matrix[i][j] = value if np.isfinite(value) else None
-                result["signed_error_correlation"] = {"coordinates": coordinates, "matrix": matrix}
-            report["results"].append(result)
-        if config.get("attack_mode") == "both":
-            comparison = []
-            for result in report["results"]:
-                for method, key in [("direct_property_inference", "signed_error"),
-                                    ("gradient_inversion", "reconstruction_signed_error")]:
-                    errors = np.array([row[key] for row in result["rows"]])
-                    comparison.append({"batch_size": result["batch_size"], "method": method,
-                                       "batches": len(errors), "mae": float(np.abs(errors).mean()),
-                                       "rmse": float(np.sqrt(np.square(errors).mean())), "bias": float(errors.mean())})
-            report["method_comparison"] = comparison
-            report["reconstruction_run_dir"] = str(self._reconstruction_run_dir)
-        root = Path(config.get("property_inference_output_dir") or Path(__file__).resolve().parents[3] / "evaluation_results")
-        root.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(ZoneInfo("America/New_York")).strftime("%Y%m%d_%H%M%S_%f%z")
-        path = root / f"{config['dataset']}_client_property_{stamp}.json"
-        path.write_text(json.dumps(report, indent=2, default=str) + '\n')
-        lines = [f"# Client property inference: {config['dataset']} ({design.get('strategy', 'constant_bias')})", "",
-                 "Direct estimates use recorded client gradients only. Client inputs/targets provide ground truth and numerical identity checks; no client-data calibration is performed.", ""]
-        if config.get("attack_mode") == "both":
-            lines += ["## Direct inference versus gradient inversion", "",
-                      "Both methods use the same recorded client batches and poisoned model states. The inversion estimate is the exact configured property measured in the reconstructed inputs. Errors are fractions, not time-series reconstruction MSE.", "",
-                      "| Batch | Batch size | Original property | Direct estimate | Reconstruction property | Direct absolute error | Inversion absolute error |",
-                      "|---:|---:|---:|---:|---:|---:|---:|"]
-            for row in rows:
-                lines.append(f"| {row['batch'] + 1} | {row['batch_size']} | {row['true_property']:.6f} | {row['estimate']:.6f} | {row['reconstruction_estimate']:.6f} | {row['absolute_error']:.6f} | {row['reconstruction_absolute_error']:.6f} |")
-            lines += ["", "| Batch size | Method | Batches | Property MAE | Property RMSE | Signed bias |",
-                      "|---:|:---|---:|---:|---:|---:|"]
-            for result in report["method_comparison"]:
-                lines.append(f"| {result['batch_size']} | {result['method']} | {result['batches']} | {result['mae']:.6f} | {result['rmse']:.6f} | {result['bias']:+.6f} |")
-            lines.append("")
-        tables = self._poison_feasibility_batch_tables(report)
-        tables[0] = "## Recorded client batches: original property versus gradient estimate"
-        tables = [line.replace('held-out batches', 'client batches') for line in tables]
-        lines += tables
-        lines += ["## Aggregate errors", "", "| Batch size | Batches | MAE | RMSE | Bias | Auxiliary constant MAE |",
-                  "|---:|---:|---:|---:|---:|---:|"]
-        for result in report['results']:
-            lines.append(f"| {result['batch_size']} | {result['batches']} | {result['mae']:.6f} | {result['rmse']:.6f} | {result['bias']:+.6f} | {result['constant_mae']:.6f} |")
-        lines += ["", "## Measurement diagnostics", "", "| Batch | Coordinate | Raw gradient | Analytical gradient | Decoded estimate | Analytical estimate | Identity error |",
-                  "|---:|:---|---:|---:|---:|---:|---:|"]
-        for row in rows:
-            for d in row['measurements']:
-                lines.append(f"| {row['batch'] + 1} | {d['coordinate']} | {d['gradient_scalar']:.8g} | {d['raw_analytic_gradient']:.8g} | {d['estimate']:.6f} | {d['analytic_measurement']:.6f} | {d['identity_error']:.3e} |")
-        lines += ["", "## Preparation and run settings", "", "```json", json.dumps({"design": design, "config": config}, indent=2, default=str), "```", ""]
-        path.with_suffix('.md').write_text('\n'.join(lines))
-        self.client_property_inference_results = report
-        self._print_batch("Client property inference report:", path.with_suffix('.md'))
-        return path
+            batch_inputs, batch_targets, self.all_batch_input_marks[batch_number], self.all_batch_target_marks[batch_number], log=self._print_batch)
 
     def gradient_inversion_attack(self, model, config, batch_number, original_dy_dx, dummy_inputs, dummy_targets, batch_inputs, batch_targets):
         if not hasattr(self, "_attack_context"):
@@ -2598,7 +2426,7 @@ class AttackTSInverseWorker(Worker):
         lines = [f"# Weights-only property measurement: {config['dataset']} ({poison_strategy})", "",
                  f"Parameter: {parameter_description}; K={K}, horizon={dataset.pred_len}, {decoding}.", "",
                  "Raw mean-MSE gradients; estimates are not clipped. This is an auxiliary-data feasibility test, not a guarantee of target-client leakage.", ""]
-        lines += self._poison_feasibility_batch_tables(report)
+        lines += property_inference.poison_feasibility_batch_tables(report)
         lines += ["## Aggregate diagnostics", "",
                  "| Batch size | Batches | Gradient MAE | Gradient RMSE | Bias | Constant MAE | Constant RMSE | True property SD | Estimate SD | Correlation | Beats constant | Within tolerance | Max identity error |",
                  "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|"]
@@ -2642,54 +2470,6 @@ class AttackTSInverseWorker(Worker):
                 config["poison_ensemble_loss_weight"] = ensemble_weight
         print(f"[Poison] Feasibility report: {report_path.with_suffix('.md')} | model checkpoint: {checkpoint_path}", flush=True)
         return model
-
-    @staticmethod
-    def _poison_feasibility_batch_tables(report):
-        """Render individual held-out observations before aggregate diagnostics."""
-        multi = "coordinates" in report["design"]
-        if report["design"].get("strategy", "constant_bias") == "fixed_projection":
-            formula = "(gradient - beta) / alpha"
-        else:
-            formula = "K × gradient / (2 × C)"
-        if multi:
-            estimate_description = ("The estimate is the arithmetic mean of the individually decoded gradients: "
-                                    f"mean({formula}), in coordinate order {report['design']['coordinates']}.")
-        else:
-            estimate_description = f"The estimate uses only the selected gradient scalar: {formula}."
-        lines = ["## Held-out batches: original property versus gradient estimate", "",
-                 "Batch size is the number of input windows in one client gradient. Each row below is one separately computed batch gradient.", "",
-                 "The original property is the mean of the exact per-window property values in that batch. "
-                 + estimate_description, "",
-                 "Property values and errors are fractions: 0.25 means 25%; an error of 0.03 means 3 percentage points. "
-                 "A positive signed error means overestimation. Batch numbers start at 1 within each batch size.", ""]
-        for result in report["results"]:
-            gradient_column = "Gradient scalars (coordinate order)" if multi else "Gradient scalar"
-            lines += [f"### Batch size {result['batch_size']}: {len(result['rows'])} held-out batches", "",
-                      f"| Batch | Original property | Gradient estimate | Estimate − original | Absolute error | {gradient_column} |",
-                      "|---:|---:|---:|---:|---:|---:|"]
-            for row in result["rows"]:
-                original, estimate = row["true_property"], row["estimate"]
-                gradient_text = ("[" + ", ".join(f"{g:.8g}" for g in row["gradient_scalars"]) + "]"
-                                 if multi else f"{row['gradient_scalar']:.8g}")
-                lines.append(f"| {row['batch'] + 1} | {original:.6f} | {estimate:.6f} "
-                             f"| {estimate - original:+.6f} | {abs(estimate - original):.6f} "
-                             f"| {gradient_text} |")
-            lines.append("")
-            if multi:
-                lines += ["Individual coordinates and ensemble (errors in property fractions):", "",
-                          "| Coordinate | MAE | RMSE | Signed bias |", "|:---|---:|---:|---:|"]
-                for row in result["coordinate_summary"]:
-                    lines.append(f"| {row['coordinate']} | {row['mae']:.6f} | {row['rmse']:.6f} | {row['bias']:+.6f} |")
-                correlation = result["signed_error_correlation"]
-                labels = [str(q) for q in correlation["coordinates"]]
-                lines += ["", "Pairwise signed estimation-error correlations (undefined when insufficient or constant):", "",
-                          "| Coordinate | " + " | ".join(labels) + " |",
-                          "|:---|" + "---:|" * len(labels)]
-                for label, values in zip(labels, correlation["matrix"]):
-                    cells = ["undefined" if value is None else f"{value:.6f}" for value in values]
-                    lines.append(f"| {label} | " + " | ".join(cells) + " |")
-                lines += ["", "Averaging is not assumed to improve accuracy; compare the individual and ensemble errors above.", ""]
-        return lines
 
     def _property_percentile_attack_loader(self, tr_dataloader, config):
         """Select full candidate batches by their mean target-channel property.
@@ -2838,13 +2618,13 @@ class AttackTSInverseWorker(Worker):
         if aggregation not in {'fedavg', 'flame'}:
             raise ValueError('fl_aggregation must be fedavg or flame.')
         aggregation_label = 'FedAvg' if aggregation == 'fedavg' else 'FLAME'
+        from sklearn.metrics.pairwise import cosine_distances, euclidean_distances
         flame_sigma = config.get('flame_sigma', 0.0001)
         if aggregation == 'flame':
             if not np.isfinite(flame_sigma) or flame_sigma < 0:
                 raise ValueError('flame_sigma must be finite and nonnegative.')
             try:
                 import hdbscan
-                from sklearn.metrics.pairwise import cosine_distances
             except ImportError as exc:
                 raise ImportError('FLAME requires hdbscan and scikit-learn; install ts-inverse[flame].') from exc
         clients = config.get('num_clients', 10)
@@ -2864,15 +2644,33 @@ class AttackTSInverseWorker(Worker):
         print(f'[{aggregation_label}] Shared-loader simulation; no server optimizer. '
               f'Aggregation={aggregation}; recorded-gradient defense={config.get("defense_name", "none")}.', flush=True)
 
-        def flame_weights(submissions, start):
-            # Match the supplied implementation's normalized clipping weights,
-            # using model deltas (the FL payload here), not observed gradients.
+        def print_update_diagnostics(submissions, start):
+            # Model deltas are the FL payload, not observed gradients.
             flat = np.stack([
                 torch.cat([(state[name] - start[name]).reshape(-1).double().cpu()
                            for name in names]).numpy()
                 for state in submissions
             ])
             distances = cosine_distances(flat).astype(np.float64)
+            # Display order only: leave submission and clustering order unchanged.
+            display_order = sorted(range(clients), key=lambda c: (not (poison_active and c in malicious_ids), c))
+            display_labels = [f'{c}:{"malicious" if poison_active and c in malicious_ids else "benign"}'
+                              for c in display_order]
+            print(f'[{aggregation_label} updates] round={round_number + 1}/{num_rounds}; '
+                  'raw model deltas before aggregation; malicious updates first.', flush=True)
+            for client, label in zip(display_order, display_labels):
+                print(f'[{aggregation_label} update] {label} norm={np.linalg.norm(flat[client]):.9g}', flush=True)
+            for title, matrix in [('Cosine distance', distances),
+                                  ('Euclidean distance', euclidean_distances(flat))]:
+                table = pd.DataFrame(matrix[np.ix_(display_order, display_order)],
+                                     index=display_labels, columns=display_labels)
+                print(f'[{aggregation_label} updates] {title} (rows/columns = client ID:role):\n'
+                      f'{table.to_string(float_format=lambda value: f"{value:.6g}")}', flush=True)
+            return flat, distances
+
+        def flame_weights(submissions, start):
+            # Reuse the printed deltas/distances for FLAME's clustering.
+            flat, distances = print_update_diagnostics(submissions, start)
             labels = hdbscan.HDBSCAN(
                 min_cluster_size=clients // 2 + 1, min_samples=1,
                 allow_single_cluster=True, metric='precomputed',
@@ -2910,6 +2708,8 @@ class AttackTSInverseWorker(Worker):
                     raise RuntimeError(f'Missing or non-finite local gradient for {name!r}.')
 
         malicious_ids = set()
+        sparse_masks = None  # Selected once, shared by all malicious clients/rounds.
+        previous_benign_delta = None
         report = {'preparation_origin': f'shared_loader_{aggregation}', 'aggregation': aggregation,
                   'flame_sigma': flame_sigma if aggregation == 'flame' else None, 'training_defense': 'none',
                   'recorded_gradient_defense': config.get('defense_name', 'none'), 'rounds': []}
@@ -2931,6 +2731,20 @@ class AttackTSInverseWorker(Worker):
             poison_steps = config.get('fl_poison_local_steps', config.get('local_steps', 1))
             poison_optimizer = config.get('fl_poison_optimizer', 'sgd')
             poison_start_round = config.get('fl_poison_start_round', 1)
+            if config.get('fl_poison_mix_enabled', False):
+                raise ValueError('Update mixing was removed. Remove fl_poison_mix_enabled/fl_poison_mix_weight '
+                                 'and use fl_poison_forecasting_loss_weight for joint-loss training.')
+            forecasting_weight = config.get('fl_poison_forecasting_loss_weight', 1.0)
+            if not isinstance(forecasting_weight, (int, float)) or not np.isfinite(forecasting_weight) or forecasting_weight < 0:
+                raise ValueError('fl_poison_forecasting_loss_weight must be finite and nonnegative.')
+            sparse_fraction = config.get('fl_poison_update_fraction', None)
+            if sparse_fraction is not None and (isinstance(sparse_fraction, bool) or
+                    not isinstance(sparse_fraction, (int, float)) or not np.isfinite(sparse_fraction) or
+                    not 0 < sparse_fraction <= 1):
+                raise ValueError('fl_poison_update_fraction must be None or finite in (0, 1].')
+            use_benign_remainder = config.get('fl_poison_benign_remainder', False)
+            if use_benign_remainder and sparse_fraction is None:
+                raise ValueError('fl_poison_benign_remainder requires fl_poison_update_fraction.')
             if poison_optimizer not in {'sgd', 'adam'}:
                 raise ValueError('fl_poison_optimizer must be sgd or adam.')
             if type(poison_start_round) is not int or poison_start_round < 1:
@@ -2955,7 +2769,10 @@ class AttackTSInverseWorker(Worker):
             design.update(fl_malicious_fraction=fraction, malicious_client_ids=sorted(malicious_ids),
                           fl_poison_local_steps=poison_steps, fl_poison_learning_rate=poison_lr,
                           fl_poison_optimizer=poison_optimizer, fl_poison_start_round=poison_start_round,
-                          training_stages=[["local_property_steps", poison_steps]])
+                          fl_poison_forecasting_loss_weight=forecasting_weight,
+                          fl_poison_update_fraction=sparse_fraction,
+                          fl_poison_benign_remainder=use_benign_remainder,
+                          training_stages=[["local_joint_loss_steps", poison_steps]])
             for key in ['feature_epochs', 'measurement_epochs']:
                 design.pop(key, None)
             setup['metadata'] = design
@@ -2992,6 +2809,8 @@ class AttackTSInverseWorker(Worker):
             print(f'[{aggregation_label} poison] requested fraction={fraction:g}, count={count}/{clients}, realized={count / clients:g}, IDs={sorted(malicious_ids)}', flush=True)
             print(f'[{aggregation_label} poison] local optimizer={poison_optimizer}; starts at round {poison_start_round}. '
                   'Before that, all clients use honest forecasting SGD. Local optimizer state resets for each client each round.', flush=True)
+            print(f'[{aggregation_label} poison] joint loss = property loss + {forecasting_weight:g} * forecasting MSE; '
+                  'one model in eval mode with its projection frozen.', flush=True)
 
         def evaluate_property(round_index):
             # One designated malicious client observes ordinary MSE gradients on
@@ -3006,8 +2825,8 @@ class AttackTSInverseWorker(Worker):
                 loss, _ = forward_loss(evaluation_model, batch)
                 gradients = torch.autograd.grad(loss, [p for p in evaluation_model.parameters() if p.requires_grad])
                 x, y, xm, ym = (v.float().to(device) for v in batch)
-                observations.append(self._evaluate_property_observation(
-                    evaluation_model, design, baseline, batch_number, gradients, x, y[:, -pred_len:, f_dim:], xm, ym))
+                observations.append(property_inference.evaluate_property_observation(
+                    evaluation_model, design, baseline, batch_number, gradients, x, y[:, -pred_len:, f_dim:], xm, ym, log=self._print_batch))
             errors = np.array([r['signed_error'] for r in observations])
             coordinates = design.get('coordinates', [design.get('coordinate')])
             per_coordinate = []
@@ -3029,6 +2848,7 @@ class AttackTSInverseWorker(Worker):
             poison_active = malicious_poisoning and round_number + 1 >= poison_start_round
             start = {name: value.detach().clone() for name, value in model.state_dict().items()}
             submissions, sizes, honest_losses, poison_losses = [], [], [], []
+            joint_diagnostics = []
             for client in range(clients):
                 try:
                     batch = next(iterator)
@@ -3043,20 +2863,53 @@ class AttackTSInverseWorker(Worker):
                 if poison_active and client in malicious_ids:
                     local.eval()
                     projection = dict(local.named_modules())[design['weight_name'].rsplit('.', 1)[0]]
+                    remainder_applied = False
+
+                    def install_benign_remainder():
+                        # Current global + previous-round arithmetic-mean honest delta,
+                        # outside M only. Projection coordinates are outside M too.
+                        with torch.no_grad():
+                            local_parameters = dict(local.named_parameters())
+                            for name in names:
+                                remainder_value = start[name] + previous_benign_delta[name]
+                                mask = sparse_masks.get(name)
+                                local_parameters[name].copy_(remainder_value if mask is None else torch.where(mask, start[name], remainder_value))
+
+                    if use_benign_remainder and previous_benign_delta is not None and sparse_masks is not None:
+                        install_benign_remainder()
+                        remainder_applied = True
                     reference = {name: value.detach().clone() for name, value in projection.state_dict().items()}
                     captured = []
                     handle = projection.register_forward_pre_hook(lambda module, args: captured.append(args[0]))
+                    client_joint_steps = []
                     try:
                         projection.weight.requires_grad_(False)
                         projection.bias.requires_grad_(False)
                         parameters = [p for p in local.parameters() if p.requires_grad]
+                        upstream = [(name, p) for name, p in local.named_parameters() if p.requires_grad]
                         if poison_optimizer == 'adam':
                             local_optimizer = torch.optim.Adam(parameters, lr=poison_lr)
                         else:
                             local_optimizer = torch.optim.SGD(parameters, lr=poison_lr)
                         local_setup = dict(setup, projection=projection)
                         budget = setup['rho']
-                        constraints = [(p, p.detach().clone(), budget * max(p.norm().item(), 1e-12)) for p in parameters] if budget is not None else []
+                        constraints = [(p, start[name], budget * max(start[name].norm().item(), 1e-12)) for name, p in upstream] if budget is not None else []
+                        def local_objectives(poison_batch):
+                            outputs, targets, _, phi, s = self._property_measurement_batch(local, poison_batch, local_setup, captured)
+                            forecasting_loss = F.mse_loss(outputs, targets)
+                            if setup['multi']:
+                                individual_loss = F.mse_loss(s, phi[:, None].expand_as(s))
+                                ensemble_loss = F.mse_loss(s.mean(1), phi)
+                                property_loss = ((1 - setup['ensemble_weight']) * individual_loss
+                                                 + setup['ensemble_weight'] * ensemble_loss)
+                            else:
+                                property_loss = F.mse_loss(s, phi)
+                                individual_loss = ensemble_loss = property_loss
+                            weighted_forecasting_loss = forecasting_weight * forecasting_loss
+                            # Zero retains the exact property-only optimization graph.
+                            loss = property_loss if forecasting_weight == 0 else property_loss + weighted_forecasting_loss
+                            return forecasting_loss, property_loss, individual_loss, ensemble_loss, weighted_forecasting_loss, loss
+
                         for _ in range(poison_steps):
                             try:
                                 poison_batch = next(auxiliary_iterator)
@@ -3064,16 +2917,57 @@ class AttackTSInverseWorker(Worker):
                                 auxiliary_iterator = iter(auxiliary)
                                 poison_batch = next(auxiliary_iterator)
                             local_optimizer.zero_grad(set_to_none=True)
-                            _, _, _, phi, s = self._property_measurement_batch(local, poison_batch, local_setup, captured)
-                            if setup['multi']:
-                                loss = ((1 - setup['ensemble_weight']) * F.mse_loss(s, phi[:, None].expand_as(s))
-                                        + setup['ensemble_weight'] * F.mse_loss(s.mean(1), phi))
-                            else:
-                                loss = F.mse_loss(s, phi)
+                            forecasting_loss, property_loss, individual_loss, ensemble_loss, weighted_forecasting_loss, loss = local_objectives(poison_batch)
                             if not torch.isfinite(loss):
                                 raise RuntimeError('Non-finite malicious local objective.')
+                            # Selection always uses the property objective, even if
+                            # forecasting is enabled. With weight zero reuse backward.
+                            selection_gradients = None
+                            if sparse_fraction is not None and sparse_masks is None and forecasting_weight != 0:
+                                selection_gradients = torch.autograd.grad(property_loss, parameters, retain_graph=True)
                             loss.backward()
                             checked_gradients(local)
+                            if sparse_fraction is not None:
+                                if sparse_masks is None:
+                                    gradients = selection_gradients if selection_gradients is not None else [p.grad for p in parameters]
+                                    if any(g is None or not torch.isfinite(g).all() for g in gradients):
+                                        raise RuntimeError('Missing or non-finite property gradient for sparse selection.')
+                                    magnitudes = torch.cat([g.detach().reshape(-1).abs() for g in gradients])
+                                    count_selected = max(1, int(magnitudes.numel() * sparse_fraction))
+                                    selected = torch.topk(magnitudes, count_selected, sorted=False).indices
+                                    flat_mask = torch.zeros(magnitudes.numel(), dtype=torch.bool, device=device)
+                                    flat_mask[selected] = True
+                                    sparse_masks, saved_parameters, offset = {}, {}, 0
+                                    for name, p in upstream:
+                                        mask = flat_mask[offset:offset + p.numel()].view_as(p)
+                                        sparse_masks[name] = mask
+                                        saved_parameters[name] = {'shape': list(p.shape),
+                                            'flat_indices': mask.reshape(-1).nonzero().flatten().cpu()}
+                                        offset += p.numel()
+                                    mask_path = path.with_suffix('.sparse_mask.pt')
+                                    mask_metadata = dict(selection='first_preparation_batch_property_gradient_topk',
+                                                         round=round_number + 1, client_id=client,
+                                                         eligible_parameters=offset, selected_parameters=count_selected,
+                                                         requested_fraction=sparse_fraction,
+                                                         realized_fraction=count_selected / offset, path=str(mask_path))
+                                    torch.save({'metadata': mask_metadata, 'parameters': saved_parameters}, mask_path)
+                                    report['sparse_mask'] = mask_metadata
+                                    print(f'[{aggregation_label} sparse] Fixed mask selected: {mask_metadata}', flush=True)
+                                    del magnitudes, selected, flat_mask, gradients, saved_parameters
+                                if use_benign_remainder and previous_benign_delta is not None and not remainder_applied:
+                                    # First mask selection may follow warmup rounds.
+                                    # Its gradients must not be used after changing the model.
+                                    install_benign_remainder()
+                                    remainder_applied = True
+                                    reference = {name: value.detach().clone() for name, value in projection.state_dict().items()}
+                                    local_optimizer.zero_grad(set_to_none=True)
+                                    forecasting_loss, property_loss, individual_loss, ensemble_loss, weighted_forecasting_loss, loss = local_objectives(poison_batch)
+                                    if not torch.isfinite(loss):
+                                        raise RuntimeError('Non-finite malicious local objective after benign remainder.')
+                                    loss.backward()
+                                    checked_gradients(local)
+                                for name, p in upstream:
+                                    p.grad.masked_fill_(~sparse_masks[name], 0.)
                             local_optimizer.step()
                             with torch.no_grad():
                                 for p, center, radius in constraints:
@@ -3083,7 +2977,19 @@ class AttackTSInverseWorker(Worker):
                                         p.copy_(center)
                                     elif norm > radius:
                                         p.copy_(center + delta * (radius / norm))
-                            poison_losses.append(loss.item())
+                                if sparse_fraction is not None:
+                                    for name, p in upstream:
+                                        # Restore against this round's global model,
+                                        # not the model used when the mask was selected.
+                                        remainder_value = start[name] + previous_benign_delta[name] if remainder_applied else start[name]
+                                        p.copy_(torch.where(sparse_masks[name], p, remainder_value))
+                            poison_losses.append(property_loss.item())
+                            client_joint_steps.append(dict(forecasting_mse=forecasting_loss.item(),
+                                                           property_loss=property_loss.item(),
+                                                           individual_property_loss=individual_loss.item(),
+                                                           ensemble_property_loss=ensemble_loss.item(),
+                                                           weighted_forecasting_loss=weighted_forecasting_loss.item(),
+                                                           total_loss=loss.item()))
                         if any(not torch.equal(value, reference[name]) for name, value in projection.state_dict().items()):
                             raise RuntimeError('Malicious local projection changed.')
                     finally:
@@ -3091,6 +2997,38 @@ class AttackTSInverseWorker(Worker):
                         captured.clear()
                         for name, p in local.named_parameters():
                             p.requires_grad_(flags[name])
+                    diagnostics = {key: float(np.mean([step[key] for step in client_joint_steps]))
+                                   for key in client_joint_steps[0]}
+                    diagnostics.update(client_id=client, forecasting_loss_weight=forecasting_weight,
+                                       local_steps=poison_steps)
+                    if sparse_fraction is not None:
+                        diagnostics['selected_parameters'] = report['sparse_mask']['selected_parameters']
+                        diagnostics['changed_parameters'] = 0
+                        for name, p in upstream:
+                            remainder_value = start[name] + previous_benign_delta[name] if remainder_applied else start[name]
+                            if not torch.equal(p.detach()[~sparse_masks[name]], remainder_value[~sparse_masks[name]]):
+                                raise RuntimeError(f'Malicious preparation changed unselected coordinates in {name!r}.')
+                            diagnostics['changed_parameters'] += torch.count_nonzero((p.detach() - start[name])[sparse_masks[name]]).item()
+                        nonzero = diagnostics['changed_parameters']
+                        eligible = report['sparse_mask']['eligible_parameters']
+                        allowed = diagnostics['selected_parameters']
+                        if nonzero > allowed:
+                            raise RuntimeError(f'Malicious model update exceeds sparse budget: {nonzero} nonzero entries, allowed {allowed}.')
+                        print(f'[{aggregation_label} sparse check] round={round_number + 1}/{num_rounds} '
+                              f'client={client} completed update: '
+                              f'nonzero_poison_delta={nonzero}/{eligible} ({100 * nonzero / eligible:.6f}%) '
+                              f'allowed={allowed}/{eligible} ({100 * allowed / eligible:.6f}%) PASS '
+                              '(upstream parameters; projection frozen)', flush=True)
+                    if use_benign_remainder:
+                        diagnostics['benign_remainder_source_round'] = round_number if remainder_applied else None
+                        diagnostics['submitted_changed_parameters'] = sum(torch.count_nonzero(p.detach() - start[name]).item()
+                                                                          for name, p in local.named_parameters() if name in names)
+                        print(f'[{aggregation_label} remainder] round={round_number + 1} client={client} '
+                              f'previous_honest_mean_round={diagnostics["benign_remainder_source_round"]}; '
+                              f'full_submission_nonzero={diagnostics["submitted_changed_parameters"]}', flush=True)
+                    joint_diagnostics.append(diagnostics)
+                    print(f'[{aggregation_label} joint loss] round={round_number + 1}/{num_rounds} '
+                          f'local-step means: {diagnostics}', flush=True)
                 else:
                     local.train()
                     local_optimizer = torch.optim.SGD(local.parameters(), lr=lr)
@@ -3114,9 +3052,22 @@ class AttackTSInverseWorker(Worker):
                 submissions.append(submission)
                 if config.get('debug_fl', False):
                     print(f'[{aggregation_label} debug] round={round_number + 1} client={client} assigned_size={sizes[-1]} poisoning={poison_active and client in malicious_ids}')
+            if malicious_poisoning and use_benign_remainder:
+                # Raw honest submissions, not FLAME weights or aggregate deltas.
+                # Update only after every client has finished using the prior cache.
+                honest_ids = [client for client in range(clients) if client not in malicious_ids]
+                with torch.no_grad():
+                    previous_benign_delta = {
+                        name: sum((submissions[client][name] - start[name]) / len(honest_ids)
+                                  for client in honest_ids)
+                        for name in names
+                    }
+                print(f'[{aggregation_label} remainder] cached arithmetic mean of honest clients {honest_ids} '
+                      f'from round={round_number + 1} for the next round.', flush=True)
             if any(size <= 0 for size in sizes):
                 raise ValueError('FedAvg assigned client batches must be nonempty.')
             if aggregation == 'fedavg':
+                print_update_diagnostics(submissions, start)
                 weights = [size / sum(sizes) for size in sizes]
             else:
                 weights, flame_diagnostics = flame_weights(submissions, start)
@@ -3166,6 +3117,11 @@ class AttackTSInverseWorker(Worker):
                        'honest_forecasting_loss': float(np.mean(honest_losses)) if honest_losses else None,
                        'malicious_poisoning_objective': float(np.mean(poison_losses)) if poison_losses else None,
                        'validation_forecasting_mse': total / elements if elements else None}
+            if malicious_poisoning and use_benign_remainder:
+                metrics['benign_remainder_cache'] = {'source_round': round_number + 1, 'client_ids': honest_ids,
+                                                    'aggregation': 'arithmetic_mean_raw_model_deltas'}
+            if malicious_poisoning:
+                metrics['malicious_joint_objectives'] = joint_diagnostics
             if aggregation == 'flame':
                 metrics['flame'] = flame_diagnostics
             if malicious_poisoning:
@@ -3192,6 +3148,7 @@ class AttackTSInverseWorker(Worker):
                      f'Requested malicious fraction: {fraction}; count: {count}/{clients}; realized: {count / clients}.', '',
                      f'Evaluator client: {evaluator_client}. Held-out auxiliary gradients are measured after every global update using a fresh global-model copy.', '',
                      f'Poisoning optimizer: {poison_optimizer}; first poisoning round: {poison_start_round}. Earlier rounds use honest training for every client.', '',
+                     f'Local objective: property loss + {forecasting_weight} * forecasting MSE. The local projection stays frozen.', '',
                      f'Training defense: none. Recorded-gradient defense: {config.get("defense_name", "none")}.', '',
                      '| Round | Honest forecast loss | Malicious objective | Validation MSE | Property MAE | Property RMSE | Improved over previous |',
                      '|---:|---:|---:|---:|---:|---:|:---|']
@@ -3200,6 +3157,12 @@ class AttackTSInverseWorker(Worker):
                 lines.append(f'| {r["round"]} | {r["honest_forecasting_loss"]} | {r["malicious_poisoning_objective"]} | {r["validation_forecasting_mse"]} | {e["mae"]} | {e["rmse"]} | {r["property_mae_improved_over_previous"]} |')
             if num_rounds == 0:
                 lines += ['', 'Zero rounds: no FL poisoning updates occurred.']
+            lines += ['', 'Joint objectives (means over each client’s local steps):', '',
+                      '| Round | Client | Forecast MSE | Property loss | Individual | Ensemble | Weighted forecast | Total |',
+                      '|---:|---:|---:|---:|---:|---:|---:|---:|']
+            for r in report['rounds']:
+                for d in r['malicious_joint_objectives']:
+                    lines.append(f'| {r["round"]} | {d["client_id"]} | {d["forecasting_mse"]} | {d["property_loss"]} | {d["individual_property_loss"]} | {d["ensemble_property_loss"]} | {d["weighted_forecasting_loss"]} | {d["total_loss"]} |')
             lines += ['', '| Round | Coordinate / ensemble | Property MAE | Property RMSE | Auxiliary constant MAE |',
                       '|---:|:---|---:|---:|---:|']
             for number, evaluation in [(0, report['initial_property_evaluation'])] + [(r['round'], r['property_evaluation']) for r in report['rounds']]:

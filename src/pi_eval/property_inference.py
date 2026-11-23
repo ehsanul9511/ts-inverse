@@ -17,6 +17,9 @@ Coincidence means at least k selected channels exceed the threshold at each
 step. The particular elevated channels may change within a sustained run.
 """
 import argparse
+import json
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 import numpy as np
 
@@ -51,6 +54,229 @@ def run_fractions(mask, minimum):
         lengths = np.flatnonzero(edges == -1) - np.flatnonzero(edges == 1)
         result[i] = lengths[lengths >= minimum].sum() / len(row)
     return result
+
+
+def evaluate_property_observation(model, design, baseline, batch_number, original_dy_dx,
+                                  batch_inputs, batch_targets, input_marks, target_marks, *, log=print):
+    """Decode/check an observed MSE gradient; log accepts a print-like callback."""
+    import torch
+    import torch.nn.functional as F
+    strategy = design.get("strategy", "constant_bias")
+    coordinates = design.get("coordinates", [design.get("coordinate")])
+    names = [name for name, p in model.named_parameters() if p.requires_grad]
+    name = design["weight_name"]
+    if names != design["parameter_names"] or len(original_dy_dx) != len(names):
+        raise ValueError("Recorded gradient ordering does not match poisoned-model parameters.")
+    gradient = original_dy_dx[names.index(name)]
+    weight = dict(model.named_parameters())[name]
+    if gradient is None or gradient.shape != weight.shape or not torch.isfinite(gradient).all():
+        raise ValueError(f"Missing, incompatible or non-finite recorded gradient for {name}.")
+    K = 1 if design["features"] == "MS" else len(design["channels"])
+    # The attack observation is only these recorded scalars. No client data,
+    # recomputed gradient or ground-truth label enters this decoding step.
+    scalars = np.array([gradient[k, j].item() for k, j in coordinates])
+    if strategy == "constant_bias":
+        individual = K * scalars / (2 * design["C"])
+    else:
+        individual = (scalars - design["beta"]) / design["alpha"]
+    estimate = float(individual.mean())
+
+    projection = dict(model.named_modules())[name.rsplit('.', 1)[0]]
+    captured = []
+    handle = projection.register_forward_pre_hook(lambda module, args: captured.append(args[0]))
+    was_training = model.training
+    try:
+        model.eval()
+        with torch.no_grad():
+            x = batch_inputs.to(device=weight.device, dtype=weight.dtype)
+            y = batch_targets.to(device=weight.device, dtype=weight.dtype)
+            horizon, history = design["pred_len"], design["label_len"]
+            decoder = torch.cat([x[:, x.shape[1] - history:], x.new_zeros(len(x), horizon, x.shape[2])], dim=1)
+            output = model(x, input_marks.to(weight.device), decoder,
+                           target_marks.to(weight.device))
+            output = output[0] if isinstance(output, (tuple, list)) else output
+            if len(captured) != 1:
+                raise ValueError("Expected one final projection invocation for client evaluation.")
+            hidden = captured[0][:, -horizon:]
+            raw = output[:, -horizon:]
+            if not torch.allclose(raw, F.linear(captured[0], projection.weight, projection.bias)[:, -horizon:], rtol=1e-5, atol=1e-6):
+                raise ValueError("Client forecast is not the raw final linear projection.")
+            output = raw[..., -1:] if design["features"] == "MS" else raw
+            if output.shape != y.shape:
+                raise ValueError("Recorded targets do not match client forecast loss slicing.")
+            values = x[..., design["property_channel"]]
+            if design["threshold_units"] == "physical" and design["scale"]:
+                c = design["property_channel"]
+                values = values * design["scaler_scale"][c] + design["scaler_mean"][c]
+            if not torch.isfinite(values).all():
+                raise ValueError("Non-finite client property inputs.")
+            phi = run_fractions((values > design["threshold"]).cpu().numpy(), design["duration"])
+            truth = float(phi.mean())
+            details = []
+            for q, (k, j) in enumerate(coordinates):
+                ell = 0 if design["features"] == "MS" else k
+                h = hidden[..., j]
+                raw_analytic = ((2.0 / K) * ((output[..., ell] - y[..., ell]) * h).mean(dim=1)).mean().item()
+                if strategy == "constant_bias":
+                    if torch.count_nonzero(projection.weight[k]).item() or projection.bias[k].item() != projection.bias.new_tensor(design["C"]).item():
+                        raise ValueError("Client model does not retain the constant-bias measurement row.")
+                    analytic = K * raw_analytic / (2 * design["C"])
+                else:
+                    analytic = (raw_analytic - design["beta"]) / design["alpha"]
+                if not np.isclose(scalars[q], raw_analytic, rtol=1e-4, atol=1e-5) or not np.isclose(individual[q], analytic, rtol=1e-4, atol=1e-5):
+                    raise ValueError(f"Recorded client gradient identity failed at [{k}, {j}] in batch {batch_number}; check model state, data and defenses.")
+                detail = {"coordinate": [k, j], "gradient_scalar": float(scalars[q]),
+                          "estimate": float(individual[q]), "raw_analytic_gradient": raw_analytic,
+                          "analytic_measurement": analytic, "feature_average": h.mean().item(),
+                          "raw_identity_error": abs(float(scalars[q]) - raw_analytic),
+                          "identity_error": abs(float(individual[q]) - analytic),
+                          "signed_error": float(individual[q]) - truth}
+                if strategy == "constant_bias":
+                    detail["target_correction"] = (y[..., ell] * h).mean().item() / design["C"]
+                details.append(detail)
+    finally:
+        handle.remove()
+        model.train(was_training)
+    row = {"batch": batch_number, "batch_size": len(batch_inputs), "estimate": estimate,
+           "true_property": truth, "per_window_true_property": phi.tolist(),
+           "signed_error": estimate - truth, "absolute_error": abs(estimate - truth),
+           "constant_error": abs(baseline - truth),
+           "measurements": details,
+           "identity_error": max(d["identity_error"] for d in details)}
+    if len(coordinates) > 1:
+        row.update({"coordinates": coordinates, "gradient_scalars": scalars.tolist(),
+                    "individual_estimates": individual.tolist()})
+    else:
+        row["gradient_scalar"] = float(scalars[0])
+    log(f"Client property batch {batch_number}: original={truth:.6f}, estimate={estimate:.6f}, "
+                      f"absolute error={row['absolute_error']:.6f}, measurements={individual.tolist()}")
+    return row
+
+
+def save_client_property_inference_report(config, preparation, rows_by_batch, *, reconstruction_run_dir=None, log=print):
+    """Write JSON/Markdown from explicit batch results; return (JSON path, report)."""
+    design = preparation["design"]
+    coordinates = design.get("coordinates", [design.get("coordinate")])
+    rows = [rows_by_batch[k] for k in sorted(rows_by_batch)]
+    report = {"evaluation": "recorded_client_gradients", "design": design, "config": config,
+              "constant_property_baseline": preparation["constant_property_baseline"], "results": []}
+    for size in sorted({row["batch_size"] for row in rows}):
+        batch_rows = [row for row in rows if row["batch_size"] == size]
+        errors = np.array([row["signed_error"] for row in batch_rows])
+        result = {"batch_size": size, "batches": len(batch_rows), "rows": batch_rows,
+                  "mae": float(np.abs(errors).mean()), "rmse": float(np.sqrt(np.square(errors).mean())),
+                  "bias": float(errors.mean()),
+                  "constant_mae": float(np.mean([row["constant_error"] for row in batch_rows]))}
+        if len(coordinates) > 1:
+            errors_by_coordinate = np.array([[d["signed_error"] for d in row["measurements"]] for row in batch_rows])
+            result["coordinate_summary"] = [
+                {"coordinate": q, "mae": float(np.abs(errors_by_coordinate[:, i]).mean()),
+                 "rmse": float(np.sqrt(np.square(errors_by_coordinate[:, i]).mean())),
+                 "bias": float(errors_by_coordinate[:, i].mean())} for i, q in enumerate(coordinates)]
+            result["coordinate_summary"].append({"coordinate": "ensemble", **{key: result[key] for key in ['mae', 'rmse', 'bias']}})
+            matrix = [[None for _ in coordinates] for _ in coordinates]
+            for i in range(len(coordinates)):
+                for j in range(len(coordinates)):
+                    if len(batch_rows) > 1 and np.ptp(errors_by_coordinate[:, i]) > 0 and np.ptp(errors_by_coordinate[:, j]) > 0:
+                        value = float(np.corrcoef(errors_by_coordinate[:, i], errors_by_coordinate[:, j])[0, 1])
+                        matrix[i][j] = value if np.isfinite(value) else None
+            result["signed_error_correlation"] = {"coordinates": coordinates, "matrix": matrix}
+        report["results"].append(result)
+    if config.get("attack_mode") == "both":
+        comparison = []
+        for result in report["results"]:
+            for method, key in [("direct_property_inference", "signed_error"),
+                                ("gradient_inversion", "reconstruction_signed_error")]:
+                errors = np.array([row[key] for row in result["rows"]])
+                comparison.append({"batch_size": result["batch_size"], "method": method,
+                                   "batches": len(errors), "mae": float(np.abs(errors).mean()),
+                                   "rmse": float(np.sqrt(np.square(errors).mean())), "bias": float(errors.mean())})
+        report["method_comparison"] = comparison
+        report["reconstruction_run_dir"] = str(reconstruction_run_dir)
+    root = Path(config.get("property_inference_output_dir") or Path(__file__).resolve().parents[2] / "evaluation_results")
+    root.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(ZoneInfo("America/New_York")).strftime("%Y%m%d_%H%M%S_%f%z")
+    path = root / f"{config['dataset']}_client_property_{stamp}.json"
+    path.write_text(json.dumps(report, indent=2, default=str) + '\n')
+    lines = [f"# Client property inference: {config['dataset']} ({design.get('strategy', 'constant_bias')})", "",
+             "Direct estimates use recorded client gradients only. Client inputs/targets provide ground truth and numerical identity checks; no client-data calibration is performed.", ""]
+    if config.get("attack_mode") == "both":
+        lines += ["## Direct inference versus gradient inversion", "",
+                  "Both methods use the same recorded client batches and poisoned model states. The inversion estimate is the exact configured property measured in the reconstructed inputs. Errors are fractions, not time-series reconstruction MSE.", "",
+                  "| Batch | Batch size | Original property | Direct estimate | Reconstruction property | Direct absolute error | Inversion absolute error |",
+                  "|---:|---:|---:|---:|---:|---:|---:|"]
+        for row in rows:
+            lines.append(f"| {row['batch'] + 1} | {row['batch_size']} | {row['true_property']:.6f} | {row['estimate']:.6f} | {row['reconstruction_estimate']:.6f} | {row['absolute_error']:.6f} | {row['reconstruction_absolute_error']:.6f} |")
+        lines += ["", "| Batch size | Method | Batches | Property MAE | Property RMSE | Signed bias |",
+                  "|---:|:---|---:|---:|---:|---:|"]
+        for result in report["method_comparison"]:
+            lines.append(f"| {result['batch_size']} | {result['method']} | {result['batches']} | {result['mae']:.6f} | {result['rmse']:.6f} | {result['bias']:+.6f} |")
+        lines.append("")
+    tables = poison_feasibility_batch_tables(report)
+    tables[0] = "## Recorded client batches: original property versus gradient estimate"
+    tables = [line.replace('held-out batches', 'client batches') for line in tables]
+    lines += tables
+    lines += ["## Aggregate errors", "", "| Batch size | Batches | MAE | RMSE | Bias | Auxiliary constant MAE |",
+              "|---:|---:|---:|---:|---:|---:|"]
+    for result in report['results']:
+        lines.append(f"| {result['batch_size']} | {result['batches']} | {result['mae']:.6f} | {result['rmse']:.6f} | {result['bias']:+.6f} | {result['constant_mae']:.6f} |")
+    lines += ["", "## Measurement diagnostics", "", "| Batch | Coordinate | Raw gradient | Analytical gradient | Decoded estimate | Analytical estimate | Identity error |",
+              "|---:|:---|---:|---:|---:|---:|---:|"]
+    for row in rows:
+        for d in row['measurements']:
+            lines.append(f"| {row['batch'] + 1} | {d['coordinate']} | {d['gradient_scalar']:.8g} | {d['raw_analytic_gradient']:.8g} | {d['estimate']:.6f} | {d['analytic_measurement']:.6f} | {d['identity_error']:.3e} |")
+    lines += ["", "## Preparation and run settings", "", "```json", json.dumps({"design": design, "config": config}, indent=2, default=str), "```", ""]
+    path.with_suffix('.md').write_text('\n'.join(lines))
+    log("Client property inference report:", path.with_suffix('.md'))
+    return path, report
+
+
+def poison_feasibility_batch_tables(report):
+    """Render individual held-out observations before aggregate diagnostics."""
+    multi = "coordinates" in report["design"]
+    if report["design"].get("strategy", "constant_bias") == "fixed_projection":
+        formula = "(gradient - beta) / alpha"
+    else:
+        formula = "K × gradient / (2 × C)"
+    if multi:
+        estimate_description = ("The estimate is the arithmetic mean of the individually decoded gradients: "
+                                f"mean({formula}), in coordinate order {report['design']['coordinates']}.")
+    else:
+        estimate_description = f"The estimate uses only the selected gradient scalar: {formula}."
+    lines = ["## Held-out batches: original property versus gradient estimate", "",
+             "Batch size is the number of input windows in one client gradient. Each row below is one separately computed batch gradient.", "",
+             "The original property is the mean of the exact per-window property values in that batch. "
+             + estimate_description, "",
+             "Property values and errors are fractions: 0.25 means 25%; an error of 0.03 means 3 percentage points. "
+             "A positive signed error means overestimation. Batch numbers start at 1 within each batch size.", ""]
+    for result in report["results"]:
+        gradient_column = "Gradient scalars (coordinate order)" if multi else "Gradient scalar"
+        lines += [f"### Batch size {result['batch_size']}: {len(result['rows'])} held-out batches", "",
+                  f"| Batch | Original property | Gradient estimate | Estimate − original | Absolute error | {gradient_column} |",
+                  "|---:|---:|---:|---:|---:|---:|"]
+        for row in result["rows"]:
+            original, estimate = row["true_property"], row["estimate"]
+            gradient_text = ("[" + ", ".join(f"{g:.8g}" for g in row["gradient_scalars"]) + "]"
+                             if multi else f"{row['gradient_scalar']:.8g}")
+            lines.append(f"| {row['batch'] + 1} | {original:.6f} | {estimate:.6f} "
+                         f"| {estimate - original:+.6f} | {abs(estimate - original):.6f} "
+                         f"| {gradient_text} |")
+        lines.append("")
+        if multi:
+            lines += ["Individual coordinates and ensemble (errors in property fractions):", "",
+                      "| Coordinate | MAE | RMSE | Signed bias |", "|:---|---:|---:|---:|"]
+            for row in result["coordinate_summary"]:
+                lines.append(f"| {row['coordinate']} | {row['mae']:.6f} | {row['rmse']:.6f} | {row['bias']:+.6f} |")
+            correlation = result["signed_error_correlation"]
+            labels = [str(q) for q in correlation["coordinates"]]
+            lines += ["", "Pairwise signed estimation-error correlations (undefined when insufficient or constant):", "",
+                      "| Coordinate | " + " | ".join(labels) + " |",
+                      "|:---|" + "---:|" * len(labels)]
+            for label, values in zip(labels, correlation["matrix"]):
+                cells = ["undefined" if value is None else f"{value:.6f}" for value in values]
+                lines.append(f"| {label} | " + " | ".join(cells) + " |")
+            lines += ["", "Averaging is not assumed to improve accuracy; compare the individual and ensemble errors above.", ""]
+    return lines
 
 
 def comparison(x, y, thresholds, duration, channels, k):
