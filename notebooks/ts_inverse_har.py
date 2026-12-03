@@ -151,8 +151,10 @@ global_config = {
     "fl_poison_learning_rate": 1e-3,
 
     "fl_poison_forecasting_loss_weight": 0.0,  # temporarily optimize only the property loss
-    "fl_poison_update_fraction": 0.01,  # fixed top 1% of upstream property-gradient coordinates
-    "fl_poison_benign_remainder": True,  # previous-round mean honest delta outside the mask
+    "fl_poison_update_fraction": None,  # no sparsity mask
+    "fl_poison_benign_remainder": False,  # no copied benign coordinates
+    "fl_poison_delta_cosine_weight": 1.0,  # experimental coefficients, not calibrated
+    "fl_poison_delta_l2_weight": 1.0,  # Euclidean distance (not squared)
 }
 
 attack_config = [

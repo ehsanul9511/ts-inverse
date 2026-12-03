@@ -2707,6 +2707,23 @@ class AttackTSInverseWorker(Worker):
                 if p.requires_grad and (p.grad is None or not torch.isfinite(p.grad).all()):
                     raise RuntimeError(f'Missing or non-finite local gradient for {name!r}.')
 
+        def delta_distances(local, start, reference):
+            # Same parameter coordinates as aggregation; no gradients through
+            # the round-start model or the cached honest reference.
+            parameters = dict(local.named_parameters())
+            deltas = [parameters[name] - start[name] for name in names]
+            refs = [reference[name] for name in names]
+            delta_norm = torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(d) for d in deltas]))
+            reference_norm = torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(r) for r in refs]))
+            l2_distance = torch.linalg.vector_norm(torch.stack([
+                torch.linalg.vector_norm(d - r) for d, r in zip(deltas, refs)]))
+            cosine_valid = delta_norm.item() > 1e-12 and reference_norm.item() > 1e-12
+            cosine_distance = delta_norm.new_zeros(())
+            if cosine_valid:
+                dot = sum((d * r).sum() for d, r in zip(deltas, refs))
+                cosine_distance = 1 - (dot / (delta_norm * reference_norm)).clamp(-1, 1)
+            return cosine_distance, l2_distance, cosine_valid
+
         malicious_ids = set()
         sparse_masks = None  # Selected once, shared by all malicious clients/rounds.
         previous_benign_delta = None
@@ -2745,6 +2762,14 @@ class AttackTSInverseWorker(Worker):
             use_benign_remainder = config.get('fl_poison_benign_remainder', False)
             if use_benign_remainder and sparse_fraction is None:
                 raise ValueError('fl_poison_benign_remainder requires fl_poison_update_fraction.')
+            cosine_weight = config.get('fl_poison_delta_cosine_weight', 0.0)
+            l2_weight = config.get('fl_poison_delta_l2_weight', 0.0)
+            for key, value in [('fl_poison_delta_cosine_weight', cosine_weight), ('fl_poison_delta_l2_weight', l2_weight)]:
+                if not isinstance(value, (int, float)) or not np.isfinite(value) or value < 0:
+                    raise ValueError(f'{key} must be finite and nonnegative.')
+            regularize_delta = cosine_weight > 0 or l2_weight > 0
+            if regularize_delta and (sparse_fraction is not None or use_benign_remainder):
+                raise ValueError('Delta regularization requires fl_poison_update_fraction=None and fl_poison_benign_remainder=False.')
             if poison_optimizer not in {'sgd', 'adam'}:
                 raise ValueError('fl_poison_optimizer must be sgd or adam.')
             if type(poison_start_round) is not int or poison_start_round < 1:
@@ -2772,6 +2797,7 @@ class AttackTSInverseWorker(Worker):
                           fl_poison_forecasting_loss_weight=forecasting_weight,
                           fl_poison_update_fraction=sparse_fraction,
                           fl_poison_benign_remainder=use_benign_remainder,
+                          fl_poison_delta_cosine_weight=cosine_weight, fl_poison_delta_l2_weight=l2_weight,
                           training_stages=[["local_joint_loss_steps", poison_steps]])
             for key in ['feature_epochs', 'measurement_epochs']:
                 design.pop(key, None)
@@ -2894,6 +2920,7 @@ class AttackTSInverseWorker(Worker):
                         local_setup = dict(setup, projection=projection)
                         budget = setup['rho']
                         constraints = [(p, start[name], budget * max(start[name].norm().item(), 1e-12)) for name, p in upstream] if budget is not None else []
+                        delta_diagnostics = {}
                         def local_objectives(poison_batch):
                             outputs, targets, _, phi, s = self._property_measurement_batch(local, poison_batch, local_setup, captured)
                             forecasting_loss = F.mse_loss(outputs, targets)
@@ -2908,6 +2935,16 @@ class AttackTSInverseWorker(Worker):
                             weighted_forecasting_loss = forecasting_weight * forecasting_loss
                             # Zero retains the exact property-only optimization graph.
                             loss = property_loss if forecasting_weight == 0 else property_loss + weighted_forecasting_loss
+                            if regularize_delta:
+                                cosine_loss, l2_loss = loss.new_zeros(()), loss.new_zeros(())
+                                cosine_valid = False
+                                if previous_benign_delta is not None:
+                                    cosine_loss, l2_loss, cosine_valid = delta_distances(local, start, previous_benign_delta)
+                                    loss = loss + cosine_weight * cosine_loss + l2_weight * l2_loss
+                                delta_diagnostics.update(delta_cosine_loss=cosine_loss.item(), delta_l2_loss=l2_loss.item(),
+                                                         weighted_delta_cosine_loss=cosine_weight * cosine_loss.item(),
+                                                         weighted_delta_l2_loss=l2_weight * l2_loss.item(),
+                                                         delta_cosine_active=float(cosine_valid))
                             return forecasting_loss, property_loss, individual_loss, ensemble_loss, weighted_forecasting_loss, loss
 
                         for _ in range(poison_steps):
@@ -2989,7 +3026,7 @@ class AttackTSInverseWorker(Worker):
                                                            individual_property_loss=individual_loss.item(),
                                                            ensemble_property_loss=ensemble_loss.item(),
                                                            weighted_forecasting_loss=weighted_forecasting_loss.item(),
-                                                           total_loss=loss.item()))
+                                                           total_loss=loss.item(), **delta_diagnostics))
                         if any(not torch.equal(value, reference[name]) for name, value in projection.state_dict().items()):
                             raise RuntimeError('Malicious local projection changed.')
                     finally:
@@ -3001,6 +3038,13 @@ class AttackTSInverseWorker(Worker):
                                    for key in client_joint_steps[0]}
                     diagnostics.update(client_id=client, forecasting_loss_weight=forecasting_weight,
                                        local_steps=poison_steps)
+                    if regularize_delta:
+                        diagnostics.update(delta_reference_round=round_number if previous_benign_delta is not None else None,
+                                           delta_cosine_weight=cosine_weight, delta_l2_weight=l2_weight)
+                        print(f'[{aggregation_label} delta penalty] round={round_number + 1} client={client} '
+                              f'reference_round={diagnostics["delta_reference_round"]}; '
+                              f'cosine_active_steps={round(diagnostics["delta_cosine_active"] * poison_steps)}/{poison_steps}; '
+                              'cosine skipped for zero delta/reference; both penalties skipped without previous reference.', flush=True)
                     if sparse_fraction is not None:
                         diagnostics['selected_parameters'] = report['sparse_mask']['selected_parameters']
                         diagnostics['changed_parameters'] = 0
@@ -3052,7 +3096,7 @@ class AttackTSInverseWorker(Worker):
                 submissions.append(submission)
                 if config.get('debug_fl', False):
                     print(f'[{aggregation_label} debug] round={round_number + 1} client={client} assigned_size={sizes[-1]} poisoning={poison_active and client in malicious_ids}')
-            if malicious_poisoning and use_benign_remainder:
+            if malicious_poisoning and (use_benign_remainder or regularize_delta):
                 # Raw honest submissions, not FLAME weights or aggregate deltas.
                 # Update only after every client has finished using the prior cache.
                 honest_ids = [client for client in range(clients) if client not in malicious_ids]
@@ -3062,7 +3106,7 @@ class AttackTSInverseWorker(Worker):
                                   for client in honest_ids)
                         for name in names
                     }
-                print(f'[{aggregation_label} remainder] cached arithmetic mean of honest clients {honest_ids} '
+                print(f'[{aggregation_label} benign reference] cached arithmetic mean of honest clients {honest_ids} '
                       f'from round={round_number + 1} for the next round.', flush=True)
             if any(size <= 0 for size in sizes):
                 raise ValueError('FedAvg assigned client batches must be nonempty.')
@@ -3117,7 +3161,7 @@ class AttackTSInverseWorker(Worker):
                        'honest_forecasting_loss': float(np.mean(honest_losses)) if honest_losses else None,
                        'malicious_poisoning_objective': float(np.mean(poison_losses)) if poison_losses else None,
                        'validation_forecasting_mse': total / elements if elements else None}
-            if malicious_poisoning and use_benign_remainder:
+            if malicious_poisoning and (use_benign_remainder or regularize_delta):
                 metrics['benign_remainder_cache'] = {'source_round': round_number + 1, 'client_ids': honest_ids,
                                                     'aggregation': 'arithmetic_mean_raw_model_deltas'}
             if malicious_poisoning:
@@ -3148,7 +3192,7 @@ class AttackTSInverseWorker(Worker):
                      f'Requested malicious fraction: {fraction}; count: {count}/{clients}; realized: {count / clients}.', '',
                      f'Evaluator client: {evaluator_client}. Held-out auxiliary gradients are measured after every global update using a fresh global-model copy.', '',
                      f'Poisoning optimizer: {poison_optimizer}; first poisoning round: {poison_start_round}. Earlier rounds use honest training for every client.', '',
-                     f'Local objective: property loss + {forecasting_weight} * forecasting MSE. The local projection stays frozen.', '',
+                     f'Local objective: property loss + {forecasting_weight} * forecasting MSE + {cosine_weight} * delta cosine distance + {l2_weight} * delta Euclidean distance. The local projection stays frozen.', '',
                      f'Training defense: none. Recorded-gradient defense: {config.get("defense_name", "none")}.', '',
                      '| Round | Honest forecast loss | Malicious objective | Validation MSE | Property MAE | Property RMSE | Improved over previous |',
                      '|---:|---:|---:|---:|---:|---:|:---|']
@@ -3163,6 +3207,13 @@ class AttackTSInverseWorker(Worker):
             for r in report['rounds']:
                 for d in r['malicious_joint_objectives']:
                     lines.append(f'| {r["round"]} | {d["client_id"]} | {d["forecasting_mse"]} | {d["property_loss"]} | {d["individual_property_loss"]} | {d["ensemble_property_loss"]} | {d["weighted_forecasting_loss"]} | {d["total_loss"]} |')
+            if regularize_delta:
+                lines += ['', 'Delta penalties (local-step means; cosine is skipped for zero vectors):', '',
+                          '| Round | Client | Reference round | Cosine | Euclidean | Weighted cosine | Weighted Euclidean | Cosine active fraction |',
+                          '|---:|---:|---:|---:|---:|---:|---:|---:|']
+                for r in report['rounds']:
+                    for d in r['malicious_joint_objectives']:
+                        lines.append(f'| {r["round"]} | {d["client_id"]} | {d["delta_reference_round"]} | {d["delta_cosine_loss"]} | {d["delta_l2_loss"]} | {d["weighted_delta_cosine_loss"]} | {d["weighted_delta_l2_loss"]} | {d["delta_cosine_active"]} |')
             lines += ['', '| Round | Coordinate / ensemble | Property MAE | Property RMSE | Auxiliary constant MAE |',
                       '|---:|:---|---:|---:|---:|']
             for number, evaluation in [(0, report['initial_property_evaluation'])] + [(r['round'], r['property_evaluation']) for r in report['rounds']]:
