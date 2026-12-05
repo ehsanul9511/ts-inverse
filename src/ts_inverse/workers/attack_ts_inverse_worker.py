@@ -62,9 +62,26 @@ FEATURE_NAMES = [
 ]
 
 WEATHER_FEATURE_NAMES = [
-    "H2OC", "PAR", "SWDR", "T", "Tdew", "Tlog", "Tpot",
-    "VPact", "VPdef", "VPmax", "max_PAR", "max_wv",
-    "p", "rain", "raining", "rh", "rho", "sh", "wd", "wv",
+    "p",
+    "T",
+    "Tpot",
+    "Tdew",
+    "rh",
+    "VPmax",
+    "VPact",
+    "VPdef",
+    "sh",
+    "H2OC",
+    "rho",
+    "wv",
+    "max_wv",
+    "wd",
+    "rain",
+    "raining",
+    "SWDR",
+    "PAR",
+    "max_PAR",
+    "Tlog",
     "OT",
 ]
 
@@ -204,7 +221,10 @@ class AttackTSInverseWorker(Worker):
         )
 
         if dataset_name in ETT_DATASETS + CUSTOM_DATASETS:
-            model = final_model_settings["_model"]()
+            if dataset_name == "weather":
+                model = final_model_settings["_model"](enc_in=21, dec_in=21, c_out=21)
+            else:
+                model = final_model_settings["_model"]()
 
         else:
             freq_in_day = self.train_datasets[0].freq_in_day
@@ -2103,7 +2123,7 @@ class AttackTSInverseWorker(Worker):
             raise ValueError(f"Expected an existing biased final Linear at {layer_name!r}. "
                              "Use the vanilla Transformer; iTransformer's output path is unsupported.")
         if projection.out_features != len(channels):
-            raise ValueError("Final projection channels must match the dataset channel order.")
+            raise ValueError("Final projection channels must match the dataset channel order.", channels, projection.out_features)
         if "poison_gradient_coordinates" in config:
             if poison_strategy != "fixed_projection":
                 raise ValueError("poison_gradient_coordinates is supported only for fixed_projection.")

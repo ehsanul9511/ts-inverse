@@ -93,7 +93,7 @@ global_config = {
     'number_of_batches': 8,
     # Use "property_percentiles" to attack batches spanning the property scores.
     'attack_batch_sampling': 'property_percentiles',
-    'attack_sampling_target_channel': 'HUFL',
+    'attack_sampling_target_channel': 'PAR',
     'attack_sampling_threshold': 0.5,
     'attack_sampling_duration': 1,
     'attack_sampling_candidate_batches': None,  # Score all available full batches.
@@ -106,13 +106,13 @@ global_config = {
     'dropout_probability_regularizer': 0,
     'dummy_init_method': 'rand',
 
-    "model_train_epochs": 200,
+    "model_train_epochs": 0,
     "model_train_batch_size": 64,
     "model_train_learning_rate": 1e-3,
 
     # Train/check a weights-only gradient measurement on auxiliary data first.
     "poison_global_model": [True],
-    "poison_target_channel": "HUFL",  # CSV channel name or zero-based input index.
+    "poison_target_channel": "PAR",  # CSV channel name or zero-based input index.
     "poison_auxiliary_split": "test",  # "test" or "val"; benign data stays intact.
     "poison_feasibility_only": False,  # Stop after held-out validation; no inversion.
     "update_model": False,
@@ -128,9 +128,9 @@ global_config = {
     "poison_property_duration": 1,
 
     "poison_strategy": "fixed_projection",
-    "poison_target_channel": "HUFL",
+    "poison_target_channel": "PAR",
     "poison_gradient_coordinates": [[
-        {"channel": "HUFL", "hidden_coordinate": j}
+        {"channel": "PAR", "hidden_coordinate": j}
         for j in [0, 8, 16, 24]
     ]],
     "poison_ensemble_loss_weight": 0.5,
@@ -155,7 +155,7 @@ global_config = {
 attack_config = [
     {
         'attack_method': 'TS-Inverse',
-        "attack_mode": "poisoning_assisted_property_inference",
+        "attack_mode": "gradient_inversion",
         # Opt-in, two-stage generative attack. The original direct-input
         # optimization remains unchanged when this flag is False.
         'timegan_gifd_enabled': True,

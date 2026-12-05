@@ -19,7 +19,7 @@ class Model(nn.Module):
     """
     name = "Transformer"
 
-    def __init__(self):
+    def __init__(self, enc_in: int = 7, dec_in: int = 7, c_out: int = 7):
         super(Model, self).__init__()
         self.extra_info = {}
         self.seq_len = 96
@@ -27,9 +27,9 @@ class Model(nn.Module):
         self.output_attention = False
 
         # Multivariate forecasting: preserve all seven channels.
-        self.enc_in = 7
-        self.dec_in = 7
-        self.c_out = 7
+        self.enc_in = enc_in
+        self.dec_in = dec_in
+        self.c_out = c_out
 
         d_model = 256
         d_ff = 256
