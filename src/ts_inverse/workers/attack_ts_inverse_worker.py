@@ -43,12 +43,15 @@ from ts_inverse.datahandler import (
     ConcatSliceDataset,
     get_mean_std_dataloader,
     get_ett_dataset,
+    get_beijing_dataset, BEIJING_STATIONS, BEIJING_NUMERIC_COLS, _resolve_beijing_csv_path,
     get_ett_client_datasets,
 )
 from .forecasting_worker import evaluate_model
 from pi_eval import property_inference
 
 ETT_DATASETS = ["ETTh1", "ETTh2", "ETTm1", "ETTm2"]
+BEIJING_DATASETS = ["Beijing", "BeijingMultiSiteAirQuality"]
+FORECAST_DATASETS = ETT_DATASETS + BEIJING_DATASETS
 
 FEATURE_NAMES = [
     "acc_x", "acc_y", "acc_z",
@@ -71,11 +74,52 @@ class AttackTSInverseWorker(Worker):
         self.worker_id = worker_id
         self.worker_name = "AttackTSInverseWorker"
 
+    @staticmethod
+    def _forecast_channels(dataset):
+        if hasattr(dataset, "channel_names"):
+            return list(dataset.channel_names)
+        return ([dataset.target] if dataset.features == "S" else
+                list(pd.read_csv(Path(dataset.root_path) / dataset.data_path, nrows=0).columns[1:]))
+
+    def _load_beijing_stations(self, config):
+        from sklearn.preprocessing import StandardScaler
+        if config.get("num_clients", 12) != 12:
+            raise ValueError("Beijing requires exactly 12 station clients.")
+        if config.get("station") not in (None, "all") or config.get("data_path") is not None:
+            raise ValueError("Load all Beijing stations; select a victim with attack_client_id instead.")
+        splits = get_beijing_dataset(root_path=config.get("root_path"),
+            seq_len=config.get("seq_len", 96), label_len=config.get("label_len", 48),
+            pred_len=config.get("pred_len", 96), features=config.get("features", "M"),
+            target=config.get("target", "PM2.5"), scale=config.get("scale", True),
+            timeenc=config.get("timeenc", 0), freq=config.get("freq", "h"))
+        # One common representation/physical threshold across station clients.
+        # Fit only training rows, before transforming validation/test splits.
+        common = StandardScaler()
+        if config.get("scale", True):
+            for part in splits[0]:
+                common.partial_fit(part.scaler.inverse_transform(part.data_x))
+        for split in splits:
+            for part in split:
+                part.channel_names = ([part.target] if part.features == "S" else
+                    [c for c in BEIJING_NUMERIC_COLS if c != part.target] +
+                    ([part.target] if part.target in BEIJING_NUMERIC_COLS else []))
+                part.data_path = str(Path(_resolve_beijing_csv_path(part.root_path, station=part.station)).resolve())
+                if part.scale:
+                    raw = part.scaler.inverse_transform(part.data_x)
+                    part.data_x = common.transform(raw)
+                    part.data_y = part.data_x.copy()
+                    part.scaler = common
+        return splits
+
     def _init_attack_worker_process(self, c, d_c, m_c, fam_c, def_c=None):
         final_model_settings = {**m_c, **fam_c}
         dataset_name = d_c["dataset"]
 
-        if dataset_name in ETT_DATASETS:
+        if dataset_name in BEIJING_DATASETS:
+            if c.get("attack_mode") != "poisoning_assisted_property_inference":
+                raise ValueError("Beijing currently supports attack_mode='poisoning_assisted_property_inference'.")
+            self.train_datasets, self.val_datasets, self.test_datasets = self._load_beijing_stations({**c, **d_c})
+        elif dataset_name in ETT_DATASETS:
             self.train_datasets, self.val_datasets, self.test_datasets = (
                 get_ett_dataset(
                     dataset=dataset_name,
@@ -158,6 +202,12 @@ class AttackTSInverseWorker(Worker):
                 for client_dataset in self.client_datasets
             ]
 
+        if dataset_name in BEIJING_DATASETS:
+            self.client_datasets = self.train_datasets
+            self.client_dataloaders = [DataLoader(part, batch_size=c.get("model_train_batch_size", 32),
+                shuffle=True, worker_init_fn=seed_worker, generator=torch.Generator().manual_seed(c["seed"] + i))
+                for i, part in enumerate(self.client_datasets)]
+
         (
             self.inputs_mean,
             self.inputs_std,
@@ -166,10 +216,23 @@ class AttackTSInverseWorker(Worker):
         ) = get_mean_std_dataloader(
             mean_std_dataloader,
             c["device"],
-            target_length=self.train_datasets[0].pred_len if dataset_name in ETT_DATASETS else None
+            target_length=self.train_datasets[0].pred_len if dataset_name in FORECAST_DATASETS else None
         )
 
-        if dataset_name in ETT_DATASETS:
+        if dataset_name in BEIJING_DATASETS:
+            from ts_inverse.models.Transformer import Model as Transformer
+            if final_model_settings["_model"] is not Transformer:
+                raise ValueError("Use the vanilla Transformer for Beijing direct property inference.")
+            channels = self._forecast_channels(self.train_datasets[0])
+            model_kwargs = {key: final_model_settings[key] for key in
+                ("d_model", "d_ff", "e_layers", "d_layers", "n_heads", "dropout", "output_attention")
+                if key in final_model_settings}
+            model_kwargs.update(enc_in=len(channels), dec_in=len(channels), c_out=len(channels),
+                seq_len=d_c.get("seq_len", 96), pred_len=d_c.get("pred_len", 96),
+                embed="timeF" if d_c.get("timeenc", 0) == 1 else "fixed", freq=d_c.get("freq", "h"))
+            model = Transformer(**model_kwargs)
+            final_model_settings.update(model_kwargs)
+        elif dataset_name in ETT_DATASETS:
             model = final_model_settings["_model"]()
 
         else:
@@ -190,6 +253,10 @@ class AttackTSInverseWorker(Worker):
             final_model_settings.update(model.extra_info)
 
         final_config = {**c, **d_c, **final_model_settings}
+        if dataset_name in BEIJING_DATASETS:
+            final_config.update(num_clients=12, client_stations=list(BEIJING_STATIONS), channel_names=channels,
+                                scaling_scope="pooled_station_training_rows")
+            final_config.setdefault("poison_target_channel", self.train_datasets[0].target)
 
         print("def_c", def_c)
         if def_c:
@@ -283,7 +350,7 @@ class AttackTSInverseWorker(Worker):
 
         dataset_name = config["dataset"]
 
-        if dataset_name in ETT_DATASETS:
+        if dataset_name in FORECAST_DATASETS:
             # ETT uses all input channels.
             # For M/S, retain all target statistics already calculated.
             if config.get("features", "M") == "MS":
@@ -301,7 +368,7 @@ class AttackTSInverseWorker(Worker):
             )
         config["model_size"] = sum(
             p.numel() for p in model.parameters()
-            if config["dataset"] not in ETT_DATASETS or p.requires_grad
+            if config["dataset"] not in FORECAST_DATASETS or p.requires_grad
         )
 
         if "aux_dataset" in config and config["aux_dataset"] is not None:
@@ -371,7 +438,7 @@ class AttackTSInverseWorker(Worker):
         }
         self._parallel_attacks = parallel
         self._attack_started_at = time.monotonic()
-        if config.get("dataset") in ETT_DATASETS and (not direct or config.get("attack_mode") == "both"):
+        if config.get("dataset") in FORECAST_DATASETS and (not direct or config.get("attack_mode") == "both"):
             self._reconstruction_run_dir = self._create_reconstruction_run(config)
 
         def run_batch(batch_number):
@@ -458,7 +525,7 @@ class AttackTSInverseWorker(Worker):
         model.eval()
 
         # All batch workers have finished saving; evaluate this run explicitly.
-        if config.get("dataset") in ETT_DATASETS and any(self._reconstruction_run_dir.glob("batch_*.pt")):
+        if config.get("dataset") in FORECAST_DATASETS and any(self._reconstruction_run_dir.glob("batch_*.pt")):
             from pi_eval.evaluate_reconstruction_run import main as evaluate_reconstruction_run
 
             wandb_run = None
@@ -684,8 +751,8 @@ class AttackTSInverseWorker(Worker):
         if mode == "both" and config.get("num_attack_steps", 0) <= 0:
             raise ValueError("attack_mode=both requires num_attack_steps > 0 to generate a reconstruction.")
         if direct:
-            if not (config.get("poison_global_model", False) or config.get("fl_poisoning_enabled", False)) or config.get("dataset") not in ETT_DATASETS:
-                raise ValueError("Direct property inference requires centralized or FL poisoning and an ETT dataset.")
+            if not (config.get("poison_global_model", False) or config.get("fl_poisoning_enabled", False)) or config.get("dataset") not in FORECAST_DATASETS:
+                raise ValueError("Direct property inference requires centralized or FL poisoning and an ETT or Beijing dataset.")
             if config.get("poison_feasibility_only", False):
                 raise ValueError("Set poison_feasibility_only=False to evaluate recorded client gradients.")
             if config.get("update_model", False) or config.get("defense_name", "none") not in {None, "none"}:
@@ -732,9 +799,12 @@ class AttackTSInverseWorker(Worker):
             raise ValueError(f"Unsupported poison strategy {strategy!r}.")
         if config.get("poison_strategy", strategy) != strategy:
             raise ValueError("Poison strategy differs from the prepared model.")
-        return property_inference.evaluate_property_observation(
+        row = property_inference.evaluate_property_observation(
             model, design, preparation["constant_property_baseline"], batch_number, original_dy_dx,
             batch_inputs, batch_targets, self.all_batch_input_marks[batch_number], self.all_batch_target_marks[batch_number], log=self._print_batch)
+        if config["dataset"] in BEIJING_DATASETS:
+            row.update(client_id=config["attack_client_id"], station=config["attack_station"])
+        return row
 
     def gradient_inversion_attack(self, model, config, batch_number, original_dy_dx, dummy_inputs, dummy_targets, batch_inputs, batch_targets):
         if not hasattr(self, "_attack_context"):
@@ -778,7 +848,7 @@ class AttackTSInverseWorker(Worker):
                     batch_inputs.shape[0] // config["inversion_batch_size"], 1, 1, 1
                 )
                 if predicted_dummy_quantile_targets is not None:
-                    if config["dataset"] in ETT_DATASETS:
+                    if config["dataset"] in FORECAST_DATASETS:
                         regularization_targets = (
                             predicted_dummy_quantile_targets.squeeze(0).repeat(
                                 batch_targets.shape[0]
@@ -830,7 +900,7 @@ class AttackTSInverseWorker(Worker):
             )
 
         optimize_targets = config["attack_targets"] and (
-            config["dataset"] in ETT_DATASETS
+            config["dataset"] in FORECAST_DATASETS
             or config["batch_size"] > 1
             or not config["one_shot_targets"]
         )
@@ -856,7 +926,7 @@ class AttackTSInverseWorker(Worker):
         )
 
         sample_mapping = np.arange(0, batch_inputs.shape[0])
-        if config['dataset'] not in ETT_DATASETS:
+        if config['dataset'] not in FORECAST_DATASETS:
             with getattr(self, "_attack_logging_lock", nullcontext()):
                 plot_original_and_dummy_data(config, sample_mapping, dummy_inputs, dummy_targets, batch_inputs, batch_targets)
 
@@ -896,7 +966,7 @@ class AttackTSInverseWorker(Worker):
                     "periodicity_regularization": zero_loss,
                 }
 
-                if config["dataset"] in ETT_DATASETS:
+                if config["dataset"] in FORECAST_DATASETS:
                     pred_len = self.train_datasets[0].pred_len
                     label_len = self.train_datasets[0].label_len
                     feature_mode = self.train_datasets[0].features
@@ -953,7 +1023,7 @@ class AttackTSInverseWorker(Worker):
                 dummy_dy_dx = torch.autograd.grad(
                     dummy_y,
                     [p for p in model.parameters()
-                     if config["dataset"] not in ETT_DATASETS or p.requires_grad],
+                     if config["dataset"] not in FORECAST_DATASETS or p.requires_grad],
                     create_graph=True,
                 )
 
@@ -1001,7 +1071,7 @@ class AttackTSInverseWorker(Worker):
                 if (
                     config.get('total_variation_beta_targets', 0) > 0
                 ):
-                    if config["dataset"] in ETT_DATASETS:
+                    if config["dataset"] in FORECAST_DATASETS:
                         tv_targets = dummy_targets
                     else:
                         tv_targets = dummy_targets.unsqueeze(-1)
@@ -1011,7 +1081,7 @@ class AttackTSInverseWorker(Worker):
                         * total_variation_time_series(tv_targets)
                     )
 
-                if config["dataset"] in ETT_DATASETS:
+                if config["dataset"] in FORECAST_DATASETS:
                     if self.train_datasets[0].features == "MS":
                         history = dummy_inputs[..., -1:]
                     else:
@@ -1040,7 +1110,7 @@ class AttackTSInverseWorker(Worker):
 
                 if config.get("lower_res_term_targets", 0) > 0:
                     with torch.no_grad():
-                        if config["dataset"] in ETT_DATASETS:
+                        if config["dataset"] in FORECAST_DATASETS:
                             targets_for_filtering = dummy_targets
                         else:
                             targets_for_filtering = dummy_targets.unsqueeze(-1)
@@ -1052,7 +1122,7 @@ class AttackTSInverseWorker(Worker):
                             warped_targets, dummy_targets.shape[1]
                         )
 
-                        if config["dataset"] not in ETT_DATASETS:
+                        if config["dataset"] not in FORECAST_DATASETS:
                             filtered_targets = filtered_targets.squeeze(-1)
 
                     loss_components["lower_resolution_targets"] = (
@@ -1081,7 +1151,7 @@ class AttackTSInverseWorker(Worker):
                         else 1
                     )
 
-                    if config['dataset'] in ETT_DATASETS:
+                    if config['dataset'] in FORECAST_DATASETS:
                         trend_loss = featurewise_trend_regularization(
                             combined_dummy_data,
                             config["trend_loss"],
@@ -1118,7 +1188,7 @@ class AttackTSInverseWorker(Worker):
                         else 1
                     )
 
-                    if config["dataset"] in ETT_DATASETS:
+                    if config["dataset"] in FORECAST_DATASETS:
                         periodicity_loss = featurewise_periodicity_regularization(
                             combined_dummy_data,
                             period=int(config["periodicity_period"]),
@@ -1143,7 +1213,7 @@ class AttackTSInverseWorker(Worker):
 
                 if config["grad_signs_for_inputs"]:
                     input_variable.grad.sign_()
-                if config["dataset"] in ETT_DATASETS:
+                if config["dataset"] in FORECAST_DATASETS:
                     if (
                         config["attack_targets"]
                         and config["grad_signs_for_targets"]
@@ -1240,7 +1310,7 @@ class AttackTSInverseWorker(Worker):
         )
 
 
-        if config["dataset"] in ETT_DATASETS:
+        if config["dataset"] in FORECAST_DATASETS:
             self._save_batch_reconstruction(config, batch_number, batch_inputs, dummy_inputs)
         return dummy_inputs.detach()
 
@@ -1401,7 +1471,7 @@ class AttackTSInverseWorker(Worker):
                     config["quantiles"],
                 )
 
-            if config["dataset"] in ETT_DATASETS:
+            if config["dataset"] in FORECAST_DATASETS:
                 # ETT targets already have a feature dimension.
                 predicted_targets = predicted_targets.repeat(
                     1,
@@ -1493,7 +1563,7 @@ class AttackTSInverseWorker(Worker):
                 def pinball_loss_simple(batch_inputs, dummy_inputs):
                     return pinball_loss(dummy_inputs, batch_inputs, config["quantiles"])
 
-                if config['dataset'] in {'mobifall'} or (config['dataset'] in ETT_DATASETS and predicted_dummy_quantile_targets is None):
+                if config['dataset'] in {'mobifall'} or (config['dataset'] in FORECAST_DATASETS and predicted_dummy_quantile_targets is None):
                     input_sample_mapping = get_batch_sample_mapping(
                         batch_inputs,
                         dummy_inputs,
@@ -1516,7 +1586,7 @@ class AttackTSInverseWorker(Worker):
                     return
 
                 if predicted_dummy_quantile_targets is not None:
-                    if config["dataset"] in ETT_DATASETS:
+                    if config["dataset"] in FORECAST_DATASETS:
                         dummy_quantile_targets = (
                             predicted_dummy_quantile_targets.squeeze(0).repeat(
                                 batch_targets.shape[0] // config["inversion_batch_size"],
@@ -1560,7 +1630,7 @@ class AttackTSInverseWorker(Worker):
                     }
                     attack_metrics.update(individual_evaluation)
 
-                if config["dataset"] in ETT_DATASETS:
+                if config["dataset"] in FORECAST_DATASETS:
                     plot_interval = max(1, config["num_learn_epochs"] // 10)
                 else:
                     plot_interval = config["num_learn_epochs"] // 10
@@ -1581,7 +1651,7 @@ class AttackTSInverseWorker(Worker):
                 dummy_inputs = dummy_inputs.repeat(batch_inputs.size(0) // dummy_inputs.size(1), 1, 1, 1)
                 dummy_inputs = dummy_inputs.view(batch_inputs.size())
                 if predicted_dummy_targets is not None:
-                    if config["dataset"] in ETT_DATASETS:
+                    if config["dataset"] in FORECAST_DATASETS:
                         predicted_dummy_targets = predicted_dummy_targets.repeat(
                             batch_targets.size(0) // predicted_dummy_targets.size(1),
                             1,
@@ -1637,7 +1707,7 @@ class AttackTSInverseWorker(Worker):
             )  # gradients are always averaged over batch size
             aux_inputs = aux_inputs.view(batch_size, config["batch_size"], *aux_inputs.shape[-2:])
 
-            if config["dataset"] in ETT_DATASETS:
+            if config["dataset"] in FORECAST_DATASETS:
                 aux_targets = aux_targets.reshape(
                     batch_size,
                     config["batch_size"],
@@ -1651,12 +1721,12 @@ class AttackTSInverseWorker(Worker):
                 )
 
             if (
-                config['dataset'] not in ETT_DATASETS and (aux_inputs.min() < 0 or aux_inputs.max() > 1)
+                config['dataset'] not in FORECAST_DATASETS and (aux_inputs.min() < 0 or aux_inputs.max() > 1)
             ):
                 self._print_batch("Aux inputs out of range:", aux_inputs.min(), aux_inputs.max())
 
             if (
-                config['dataset'] not in ETT_DATASETS and (aux_targets.min() < 0 or aux_targets.max() > 1)
+                config['dataset'] not in FORECAST_DATASETS and (aux_targets.min() < 0 or aux_targets.max() > 1)
             ):
                 self._print_batch("Aux targets out of range:", aux_targets.min(), aux_targets.max())
 
@@ -1866,8 +1936,8 @@ class AttackTSInverseWorker(Worker):
         poison_strategy = config.get("poison_strategy", "fixed_projection")
         if poison_strategy not in {"constant_bias", "fixed_projection"}:
             raise ValueError("poison_strategy must be 'constant_bias' or 'fixed_projection'.")
-        if config["dataset"] not in ETT_DATASETS or config.get("aux_dataset") is not None:
-            raise ValueError("Weights-only measurement preparation requires the existing ETT auxiliary splits.")
+        if config["dataset"] not in FORECAST_DATASETS or config.get("aux_dataset") is not None:
+            raise ValueError("Weights-only measurement preparation requires the existing forecasting auxiliary splits.")
         feasibility_only = config.get("poison_feasibility_only", False)
         if not feasibility_only and (config.get("update_model", False)
                                     or config.get("defense_name", "none") not in {None, "none"}):
@@ -1880,7 +1950,7 @@ class AttackTSInverseWorker(Worker):
         if mode not in {"M", "MS", "S"}:
             raise ValueError(f"Unsupported ETT feature mode {mode!r}.")
         source = Path(dataset.root_path) / dataset.data_path
-        channels = ([dataset.target] if mode == "S" else list(pd.read_csv(source, nrows=0).columns[1:]))
+        channels = self._forecast_channels(dataset)
 
         def channel_index(value, key):
             if isinstance(value, str) and value in channels:
@@ -1982,13 +2052,15 @@ class AttackTSInverseWorker(Worker):
         for part in auxiliary_sets:
             if (part.features, part.seq_len, part.label_len, part.pred_len) != (mode, dataset.seq_len, dataset.label_len, dataset.pred_len):
                 raise ValueError("Auxiliary preprocessing/window lengths must match the benign dataset.")
-            if ((Path(part.root_path) / part.data_path).resolve() != source.resolve()
+            if ((config["dataset"] not in BEIJING_DATASETS and (Path(part.root_path) / part.data_path).resolve() != source.resolve())
                     or (part.target, part.scale, part.timeenc, part.freq)
                     != (dataset.target, dataset.scale, dataset.timeenc, dataset.freq)
                     or (scaler is not None and (
                         not np.array_equal(part.scaler.mean_, scaler.mean_)
                         or not np.array_equal(part.scaler.scale_, scaler.scale_)))):
                 raise ValueError("Auxiliary channel order, source and scaling must match the benign dataset.")
+            if config["dataset"] in BEIJING_DATASETS and self._forecast_channels(part) != channels:
+                raise ValueError("Beijing auxiliary channel ordering differs between stations.")
             span = part.seq_len + part.pred_len
             raw_length = len(part) + span - 1
             start = part.seq_len  # Skip the ETT loader's preceding-split lookback.
@@ -2001,6 +2073,8 @@ class AttackTSInverseWorker(Worker):
             holdout_parts.append(Subset(part, range(boundary, len(part))))
             partitions.append({"preparation_start": start, "preparation_stop": train_stop,
                                "holdout_start": boundary, "holdout_stop": len(part), "window_span": span})
+            if config["dataset"] in BEIJING_DATASETS:
+                partitions[-1]["station"] = part.station
         if not preparation_parts:
             raise ValueError("No auxiliary datasets available.")
         preparation, holdout = ConcatDataset(preparation_parts), ConcatDataset(holdout_parts)
@@ -2044,6 +2118,11 @@ class AttackTSInverseWorker(Worker):
             "feature_epochs": feature_epochs, "measurement_epochs": measurement_epochs,
             "batch_size": batch_size, "learning_rate": lr, "seed": seed, "initialization_seed": config["seed"],
         }
+        if config["dataset"] in BEIJING_DATASETS:
+            metadata["station_sources"] = [dict(station=p.station, path=p.data_path,
+                size=Path(p.data_path).stat().st_size, mtime_ns=Path(p.data_path).stat().st_mtime_ns)
+                for p in self.train_datasets]
+            metadata["scaling_scope"] = "pooled_station_training_rows"
         if poison_strategy == "constant_bias":
             # Keep the legacy metadata and digest exactly: absent strategy means constant_bias.
             metadata["C"] = C
@@ -2479,9 +2558,7 @@ class AttackTSInverseWorker(Worker):
         with their original inputs, forecast labels, and timestamps.
         """
         dataset = self.train_datasets[0]
-        channels = ([dataset.target] if dataset.features == "S" else list(
-            pd.read_csv(Path(dataset.root_path) / dataset.data_path, nrows=0).columns[1:]
-        ))
+        channels = self._forecast_channels(dataset)
         requested = config.get("attack_sampling_target_channel", config.get("poison_target_channel"))
         if isinstance(requested, str) and requested in channels:
             channel = channels.index(requested)
@@ -2627,7 +2704,10 @@ class AttackTSInverseWorker(Worker):
                 import hdbscan
             except ImportError as exc:
                 raise ImportError('FLAME requires hdbscan and scikit-learn; install ts-inverse[flame].') from exc
-        clients = config.get('num_clients', 10)
+        station_clients = config.get("dataset") in BEIJING_DATASETS
+        clients = config.get('num_clients', 12 if station_clients else 10)
+        if station_clients and (clients != 12 or len(self.client_dataloaders or []) != 12):
+            raise ValueError("Beijing FL requires 12 station dataloaders and num_clients=12.")
         steps, lr = config.get('local_steps', 1), config.get('local_lr', 1e-3)
         if type(clients) is not int or clients < 1 or type(num_rounds) is not int or num_rounds < 0:
             raise ValueError('Use positive num_clients and nonnegative integer model_train_epochs.')
@@ -2641,7 +2721,8 @@ class AttackTSInverseWorker(Worker):
         f_dim = -1 if dataset.features == 'MS' else 0
         names = [name for name, p in model.named_parameters() if p.requires_grad]
         flags = {name: p.requires_grad for name, p in model.named_parameters()}
-        print(f'[{aggregation_label}] Shared-loader simulation; no server optimizer. '
+        client_layout = '12 station clients' if station_clients else 'Shared-loader simulation'
+        print(f'[{aggregation_label}] {client_layout}; no server optimizer. '
               f'Aggregation={aggregation}; recorded-gradient defense={config.get("defense_name", "none")}.', flush=True)
 
         def print_update_diagnostics(submissions, start):
@@ -2730,6 +2811,9 @@ class AttackTSInverseWorker(Worker):
         report = {'preparation_origin': f'shared_loader_{aggregation}', 'aggregation': aggregation,
                   'flame_sigma': flame_sigma if aggregation == 'flame' else None, 'training_defense': 'none',
                   'recorded_gradient_defense': config.get('defense_name', 'none'), 'rounds': []}
+        if station_clients:
+            report.update(client_stations=list(BEIJING_STATIONS), client_layout="one_station_per_client",
+                          preparation_origin=f'station_clients_{aggregation}')
         if malicious_poisoning:
             if config.get('poison_feasibility_only', False):
                 raise ValueError('FL poisoning does not support poison_feasibility_only=True.')
@@ -2779,7 +2863,7 @@ class AttackTSInverseWorker(Worker):
             eval_batches = config.get('fl_poison_eval_batches', config.get('poison_validation_batches', 8))
             if any(type(n) is not int or n < 1 for n in [poison_steps, poison_size, eval_batches]) or not np.isfinite(poison_lr) or poison_lr <= 0:
                 raise ValueError('FL poison steps/batch sizes/evaluation batches and learning rate must be positive.')
-            channel_names = ([dataset.target] if dataset.features == 'S' else list(pd.read_csv(Path(dataset.root_path) / dataset.data_path, nrows=0).columns[1:]))
+            channel_names = self._forecast_channels(dataset)
             setup_config = dict(config)
             setup_config.setdefault('seed', 0)
             setup_config.setdefault('device', str(device))
@@ -2870,17 +2954,25 @@ class AttackTSInverseWorker(Worker):
             report['initial_property_evaluation'] = evaluate_property(0)
             path.write_text(json.dumps(report, indent=2) + '\n')
         iterator = iter(model_train_loader)
+        station_iterators = [iter(loader) for loader in self.client_dataloaders] if station_clients else None
         for round_number in range(num_rounds):
             poison_active = malicious_poisoning and round_number + 1 >= poison_start_round
             start = {name: value.detach().clone() for name, value in model.state_dict().items()}
             submissions, sizes, honest_losses, poison_losses = [], [], [], []
             joint_diagnostics = []
             for client in range(clients):
-                try:
-                    batch = next(iterator)
-                except StopIteration:
-                    iterator = iter(model_train_loader)
-                    batch = next(iterator)
+                if station_clients:
+                    try:
+                        batch = next(station_iterators[client])
+                    except StopIteration:
+                        station_iterators[client] = iter(self.client_dataloaders[client])
+                        batch = next(station_iterators[client])
+                else:
+                    try:
+                        batch = next(iterator)
+                    except StopIteration:
+                        iterator = iter(model_train_loader)
+                        batch = next(iterator)
                 sizes.append(len(batch[0]))  # Auxiliary volume and repeated steps never affect weight.
                 local = deepcopy(model)
                 local.load_state_dict(start, strict=True)
@@ -3187,7 +3279,7 @@ class AttackTSInverseWorker(Worker):
             self.poison_feasibility_results = {'design': design, 'constant_property_baseline': baseline,
                                              'preparation_origin': f'malicious_client_{aggregation}', 'evaluation': final}
             path.write_text(json.dumps(report, indent=2) + '\n')
-            lines = [f'# Shared-loader malicious-client {aggregation_label}', '',
+            lines = [f'# {client_layout}: malicious-client {aggregation_label}', '',
                      f'Aggregation: {aggregation}. FedAvg uses assigned batch-size weights; FLAME uses cosine clustering and normalized clipping weights on model deltas, plus noise. Individual benign gradients are observed separately; they are not model submissions.', '',
                      f'Requested malicious fraction: {fraction}; count: {count}/{clients}; realized: {count / clients}.', '',
                      f'Evaluator client: {evaluator_client}. Held-out auxiliary gradients are measured after every global update using a fresh global-model copy.', '',
@@ -3227,19 +3319,19 @@ class AttackTSInverseWorker(Worker):
         return report
 
     def train_model_and_record(self, model, tr_dataloader, config):
-        if config.get("fl_poisoning_enabled", False) and (config.get("poison_feasibility_only", False) or config.get("dataset") not in ETT_DATASETS):
-            raise ValueError("FL poisoning requires ETT and poison_feasibility_only=False.")
+        if config.get("fl_poisoning_enabled", False) and (config.get("poison_feasibility_only", False) or config.get("dataset") not in FORECAST_DATASETS):
+            raise ValueError("FL poisoning requires ETT or Beijing and poison_feasibility_only=False.")
         dataset = config["dataset"]
         sampling = config.get("attack_batch_sampling", "random")
         if sampling not in {"random", "property_percentiles"}:
             raise ValueError("attack_batch_sampling must be 'random' or 'property_percentiles'.")
-        if sampling == "property_percentiles" and dataset not in ETT_DATASETS:
-            raise ValueError("Property-percentile attack sampling currently supports ETT datasets only.")
-        if config.get("poison_global_model", False) and dataset not in ETT_DATASETS:
-            raise ValueError("Poisoned global-model training currently supports ETT datasets only.")
+        if sampling == "property_percentiles" and dataset not in FORECAST_DATASETS:
+            raise ValueError("Property-percentile attack sampling currently supports forecasting datasets only.")
+        if config.get("poison_global_model", False) and dataset not in FORECAST_DATASETS:
+            raise ValueError("Poisoned global-model training currently supports forecasting datasets only.")
         model.to(config["device"])
         all_batch_inputs, all_batch_targets, all_model_state_dicts, all_model_gradients, all_model_updates = [], [], [], [], []
-        if dataset in ETT_DATASETS:
+        if dataset in FORECAST_DATASETS:
             pred_len = self.train_datasets[0].pred_len
             label_len = self.train_datasets[0].label_len
             feature_mode = self.train_datasets[0].features
@@ -3267,7 +3359,8 @@ class AttackTSInverseWorker(Worker):
                 # clean FL training here would undo the experimental intervention.
                 model_train_epochs = 0
             else:
-                print("[Preparation] Clean shared-loader FL selected.")
+                print("[Preparation] Clean station-client FL selected." if dataset in BEIJING_DATASETS
+                      else "[Preparation] Clean shared-loader FL selected.")
 
             model_train_loader = DataLoader(
                 tr_dataloader.dataset,
@@ -3300,6 +3393,20 @@ class AttackTSInverseWorker(Worker):
 
             self.all_batch_input_marks = []
             self.all_batch_target_marks = []
+
+            if dataset in BEIJING_DATASETS:
+                malicious_ids = getattr(self, "federated_training_results", {}).get("malicious_client_ids", [])
+                client_id = config.get("attack_client_id")
+                if client_id is None:
+                    client_id = next(i for i in range(12) if i not in malicious_ids)
+                if type(client_id) is not int or not 0 <= client_id < 12:
+                    raise ValueError("attack_client_id must be an integer from 0 to 11.")
+                config.update(attack_client_id=client_id, attack_station=self.train_datasets[client_id].station)
+                tr_dataloader = DataLoader(self.train_datasets[client_id], batch_size=config.get("batch_size", 32),
+                    shuffle=True, generator=self.g)
+                if number_of_batches > len(tr_dataloader):
+                    raise ValueError("Requested more gradient batches than available at the target station.")
+                print(f'[Beijing] Recording benign gradients from client {client_id}: {config["attack_station"]}')
 
             attack_loader = (
                 self._property_percentile_attack_loader(tr_dataloader, config)
@@ -3845,7 +3952,7 @@ class AttackTSInverseWorker(Worker):
             attack_metrics.update(mean_evaluation)
 
             # Optional evaluation only; existing datasets/configs remain unchanged.
-            if dataset_name in ETT_DATASETS and (
+            if dataset_name in FORECAST_DATASETS and (
                 config.get("eval_ts2vec", False) or config.get("eval_catch22", False)
             ):
                 interval = int(config.get("extra_eval_interval", 0))
@@ -3876,7 +3983,7 @@ class AttackTSInverseWorker(Worker):
                 }
                 attack_metrics.update(individual_evaluation)
 
-            if dataset_name not in ETT_DATASETS and attack_step % (num_attack_steps // log_plots_n_times) == 0:
+            if dataset_name not in FORECAST_DATASETS and attack_step % (num_attack_steps // log_plots_n_times) == 0:
                 df, fig = plot_original_and_dummy_data(
                     config, sample_mapping, dummy_inputs, dummy_targets, batch_inputs, batch_targets
                 )
@@ -3884,7 +3991,7 @@ class AttackTSInverseWorker(Worker):
                 self._log_matplotlib_figure(fig, step=attack_step + attack_step_offset, log_name=f"_batch_{batch_number}")
 
             elif attack_step % (num_attack_steps // log_plots_n_times) == 0 or attack_step == num_attack_steps - 1:
-                plot_targets_separate = config.get("plot_targets_separate", dataset_name in ETT_DATASETS)
+                plot_targets_separate = config.get("plot_targets_separate", dataset_name in FORECAST_DATASETS)
                 reconstruction_plot_styles = config.get("reconstruction_plot_styles", ["overlay", "channel_grid"])
                 for style in reconstruction_plot_styles:
                     for sample_idx in range(batch_inputs.shape[0]):
@@ -4179,7 +4286,7 @@ def plot_channel_grid_original_vs_reconstructed(config, sample_mapping, dummy_in
     return df, fig
 
 def get_feature_names(config, num_features):
-    if config["dataset"] in ETT_DATASETS:
+    if config["dataset"] in FORECAST_DATASETS:
         if config.get("features", "M") == "S":
             names = [config.get("target", "OT")]
         else:
@@ -4347,13 +4454,13 @@ def create_gradient_inversion_dataloader(
     model.eval()
     gradient_parameters = [
         p for p in model.parameters()
-        if config["dataset"] not in ETT_DATASETS or p.requires_grad
+        if config["dataset"] not in FORECAST_DATASETS or p.requires_grad
     ]
 
     folder_path = "../data/_model_dataset_gradients/"
     task_kind = "forecasting_mse_v1"
     # Path where the dataset will be saved or loaded from
-    if config["dataset"] in ETT_DATASETS:
+    if config["dataset"] in FORECAST_DATASETS:
         # TODO: Include the complete configuration, victim weights, and
         # auxiliary-data identity. Currently assumes one fixed setup per dataset.
         dataset_path = (
@@ -4381,7 +4488,7 @@ def create_gradient_inversion_dataloader(
         for i, batch in enumerate(aux_dataloader):
             model.zero_grad(set_to_none=True)
 
-            if config["dataset"] in ETT_DATASETS:
+            if config["dataset"] in FORECAST_DATASETS:
                 (
                     aux_batch_inputs,
                     aux_batch_targets,
@@ -4490,7 +4597,7 @@ def create_gradient_inversion_dataloader(
             aux_y.backward()
 
             if config["verbose"]:
-                if config["dataset"] in ETT_DATASETS:
+                if config["dataset"] in FORECAST_DATASETS:
                     for name, parameter in model.named_parameters():
                         if not parameter.requires_grad:
                             continue
@@ -4606,7 +4713,7 @@ def plot_quantile_dummy_data(config, sample_mapping, dummy_quantile_inputs, dumm
 
         # Plotting quantiles for dummy targets
         for q in range(num_quantiles):
-            if config["dataset"] in ETT_DATASETS:
+            if config["dataset"] in FORECAST_DATASETS:
                 for feature in range(dummy_quantile_targets.shape[2]):
                     dummy_target_quantiles = (
                         dummy_quantile_targets[j, :, feature, q]
@@ -4645,7 +4752,7 @@ def plot_quantile_dummy_data(config, sample_mapping, dummy_quantile_inputs, dumm
     # Create weights and biases plot & dataframe
     fill_nan = np.empty(batch_targets.shape[1])
     fill_nan.fill(np.nan)
-    if config["dataset"] in ETT_DATASETS:
+    if config["dataset"] in FORECAST_DATASETS:
         batch_targets_dict = {
             f"batch_targets_{i}_{feature}": np.concatenate(
                 (

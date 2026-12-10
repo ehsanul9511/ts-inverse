@@ -200,6 +200,9 @@ def save_client_property_inference_report(config, preparation, rows_by_batch, *,
     path.write_text(json.dumps(report, indent=2, default=str) + '\n')
     lines = [f"# Client property inference: {config['dataset']} ({design.get('strategy', 'constant_bias')})", "",
              "Direct estimates use recorded client gradients only. Client inputs/targets provide ground truth and numerical identity checks; no client-data calibration is performed.", ""]
+    if config.get("attack_station") is not None:
+        lines += [f"Target client: {config['attack_client_id']}; station: {config['attack_station']}.", "",
+                  "The property uses the channel order and shared training-fitted scaler in the measurement design.", ""]
     if config.get("attack_mode") == "both":
         lines += ["## Direct inference versus gradient inversion", "",
                   "Both methods use the same recorded client batches and poisoned model states. The inversion estimate is the exact configured property measured in the reconstructed inputs. Errors are fractions, not time-series reconstruction MSE.", "",

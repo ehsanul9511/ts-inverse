@@ -1,5 +1,6 @@
 from distutils.util import strtobool
 import datetime
+import glob
 import os
 from pandas import Series
 import torch
@@ -13,6 +14,62 @@ from matplotlib.lines import Line2D
 from matplotlib.ticker import FuncFormatter
 
 ETT_STAMP_PREFIX = "stamp_"
+
+BEIJING_STATIONS = [
+    "Aotizhongxin",
+    "Changping",
+    "Dingling",
+    "Dongsi",
+    "Guanyuan",
+    "Gucheng",
+    "Huairou",
+    "Nongzhanguan",
+    "Shunyi",
+    "Tiantan",
+    "Wanliu",
+    "Wanshouxigong",
+]
+
+BEIJING_NUMERIC_COLS = [
+    "PM2.5",
+    "PM10",
+    "SO2",
+    "NO2",
+    "CO",
+    "O3",
+    "TEMP",
+    "PRES",
+    "DEWP",
+    "RAIN",
+    "WSPM",
+]
+
+_BEIJING_INNER_DIR = "PRSA_Data_20130301-20170228"
+
+
+def _build_time_stamp(date, timeenc=0, freq="h", minute_level=False):
+    """Build calendar or timeF stamp dataframe prefixed with ETT_STAMP_PREFIX."""
+    if timeenc == 0:
+        stamp = pd.DataFrame(
+            {
+                "month": date.dt.month,
+                "day": date.dt.day,
+                "weekday": date.dt.weekday,
+                "hour": date.dt.hour,
+            }
+        )
+        if minute_level:
+            stamp["minute"] = date.dt.minute // 15
+    elif timeenc == 1:
+        # NOTE: time_features is not imported in this module (same as the
+        # original classes). Import it from the iTransformer utils if needed.
+        arr = time_features(pd.to_datetime(date.values), freq=freq).transpose(1, 0)
+        stamp = pd.DataFrame(arr)
+    else:
+        raise ValueError(f"Unknown timeenc {timeenc!r}")
+
+    stamp.columns = [f"{ETT_STAMP_PREFIX}{c}" for c in stamp.columns]
+    return stamp.reset_index(drop=True)
 
 
 def load_ett_dataframe(
@@ -75,27 +132,7 @@ def load_ett_dataframe(
     )
 
     # Time stamps are built from the sorted dates, then the date column is dropped.
-    date = frame["date"]
-    if timeenc == 0:
-        stamp = pd.DataFrame(
-            {
-                "month": date.dt.month,
-                "day": date.dt.day,
-                "weekday": date.dt.weekday,
-                "hour": date.dt.hour,
-            }
-        )
-        if minute_level:
-            stamp["minute"] = date.dt.minute // 15
-    elif timeenc == 1:
-        # NOTE: time_features is not imported in this module (same as the
-        # original classes). Import it from the iTransformer utils if needed.
-        arr = time_features(pd.to_datetime(date.values), freq=freq).transpose(1, 0)
-        stamp = pd.DataFrame(arr)
-    else:
-        raise ValueError(f"Unknown timeenc {timeenc!r}")
-
-    stamp.columns = [f"{ETT_STAMP_PREFIX}{c}" for c in stamp.columns]
+    stamp = _build_time_stamp(frame["date"], timeenc=timeenc, freq=freq, minute_level=minute_level)
     frame = pd.concat([frame.drop(columns=["date"]), stamp], axis=1)
     return frame, scaler
 
@@ -436,6 +473,337 @@ def get_ett_client_datasets(
     print(
         f"{dataset}: {num_clients} clients x {len(client_frames[0])} rows "
         f"-> {len(client_datasets[0])} windows per client"
+    )
+    return client_datasets
+
+
+def _resolve_beijing_root_path(root_path=None):
+    """Locate the Beijing Multi-Site Air Quality data directory when root_path is omitted."""
+    if root_path is not None:
+        return root_path
+    candidates = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "data", "BeijingMultiSiteAirQuality"),
+        "./data/BeijingMultiSiteAirQuality",
+        "../data/BeijingMultiSiteAirQuality",
+        "../../data/BeijingMultiSiteAirQuality",
+    ]
+    for candidate in candidates:
+        if os.path.isdir(candidate):
+            return os.path.normpath(candidate)
+    raise ValueError("root_path must be specified for Beijing air quality dataset.")
+
+
+def _resolve_beijing_csv_path(root_path, station=None, data_path=None):
+    """Resolve the CSV path for a Beijing monitoring station."""
+    if data_path is not None:
+        candidate = data_path if os.path.isabs(data_path) else os.path.join(root_path, data_path)
+        if not os.path.isfile(candidate):
+            nested = os.path.join(root_path, _BEIJING_INNER_DIR, data_path)
+            if os.path.isfile(nested):
+                return nested
+            raise FileNotFoundError(f"Beijing CSV not found at {candidate!r}")
+        return candidate
+
+    if not station:
+        raise ValueError("Either station or data_path must be specified for Beijing dataset.")
+
+    station_map = {s.lower(): s for s in BEIJING_STATIONS}
+    canonical_station = station_map.get(station.lower(), station)
+
+    search_dirs = [root_path, os.path.join(root_path, _BEIJING_INNER_DIR)]
+    for search_dir in search_dirs:
+        exact = os.path.join(search_dir, f"PRSA_Data_{canonical_station}_20130301-20170228.csv")
+        if os.path.isfile(exact):
+            return exact
+        matches = sorted(glob.glob(os.path.join(search_dir, f"PRSA_Data_{canonical_station}_*.csv")))
+        if matches:
+            return matches[0]
+
+    raise FileNotFoundError(
+        f"Could not find CSV for Beijing station {station!r} under {root_path!r}. "
+        f"Expected one of {BEIJING_STATIONS}."
+    )
+
+
+def load_beijing_dataframe(
+    root_path=None,
+    data_path=None,
+    station="Aotizhongxin",
+    flag="train",
+    seq_len=96,
+    pred_len=96,
+    features="M",
+    target="PM2.5",
+    scale=True,
+    timeenc=0,
+    freq="h",
+):
+    """
+    Load and preprocess one Beijing Multi-Site Air Quality station CSV into (frame, scaler).
+
+    Keeps all 11 numeric pollutant/meteorological columns (dropping non-numeric `wd` and
+    metadata columns), fills missing values via linear interpolation + forward/backward fill,
+    splits 70% / 10% / 20% (train / val / test) with `seq_len` lookback on val/test,
+    standardizes using a StandardScaler fit strictly on the train split, and appends
+    `ETT_STAMP_PREFIX` calendar/time stamp columns.
+    """
+    if flag not in ["train", "val", "test"]:
+        raise ValueError(f"Unknown flag {flag!r}; expected 'train', 'val', or 'test'.")
+    if features not in ("M", "MS", "S"):
+        raise ValueError(f"Unknown features mode {features!r}")
+
+    resolved_root = _resolve_beijing_root_path(root_path)
+    csv_path = _resolve_beijing_csv_path(resolved_root, station=station, data_path=data_path)
+    df_raw = pd.read_csv(csv_path)
+
+    set_type = {"train": 0, "val": 1, "test": 2}[flag]
+
+    # Build chronological timestamp from year/month/day/hour and sort before splitting.
+    dates = pd.to_datetime(df_raw[["year", "month", "day", "hour"]])
+    sort_order = dates.argsort(kind="stable")
+    df_raw = df_raw.iloc[sort_order].reset_index(drop=True)
+    dates = dates.iloc[sort_order].reset_index(drop=True)
+
+    if features in ("M", "MS"):
+        if features == "MS" and target not in BEIJING_NUMERIC_COLS:
+            raise ValueError(
+                f"Unknown target column {target!r} for Beijing dataset. "
+                f"Choose from {BEIJING_NUMERIC_COLS}."
+            )
+        if target in BEIJING_NUMERIC_COLS:
+            cols = [c for c in BEIJING_NUMERIC_COLS if c != target] + [target]
+        else:
+            cols = list(BEIJING_NUMERIC_COLS)
+        df_data = df_raw[cols]
+    else:
+        if target not in BEIJING_NUMERIC_COLS:
+            raise ValueError(
+                f"Unknown target column {target!r} for Beijing dataset. "
+                f"Choose from {BEIJING_NUMERIC_COLS}."
+            )
+        df_data = df_raw[[target]]
+
+    # Coerce to numeric and impute NAs without dropping rows (preserves hourly cadence).
+    df_data = df_data.apply(pd.to_numeric, errors="coerce")
+    df_data = df_data.interpolate(method="linear").ffill().bfill()
+    if df_data.isna().any().any():
+        raise ValueError(f"Beijing CSV {csv_path!r} contains columns that are entirely NA.")
+
+    n_rows = len(df_data)
+    num_train = int(n_rows * 0.7)
+    num_test = int(n_rows * 0.2)
+    num_vali = n_rows - num_train - num_test
+    border1s = [0, num_train - seq_len, n_rows - num_test - seq_len]
+    border2s = [num_train, num_train + num_vali, n_rows]
+    border1, border2 = border1s[set_type], border2s[set_type]
+
+    if border1 < 0 or (border2 - border1) < (seq_len + pred_len):
+        raise ValueError(
+            f"Insufficient rows ({n_rows}) in {csv_path!r} for split {flag!r} "
+            f"with seq_len={seq_len}, pred_len={pred_len}."
+        )
+
+    scaler = StandardScaler()
+    if scale:
+        scaler.fit(df_data.iloc[border1s[0]:border2s[0]].values)
+        values = scaler.transform(df_data.values)
+    else:
+        values = df_data.values
+
+    frame = pd.DataFrame(values[border1:border2], columns=df_data.columns)
+    stamp = _build_time_stamp(
+        dates.iloc[border1:border2].reset_index(drop=True),
+        timeenc=timeenc,
+        freq=freq,
+        minute_level=False,
+    )
+    frame = pd.concat([frame, stamp], axis=1)
+    return frame, scaler
+
+
+class Dataset_Beijing(_ETTFromDataFrameMixin, Dataset):
+    """Hourly multivariate/univariate Dataset for a Beijing Multi-Site Air Quality station."""
+
+    def __init__(
+        self,
+        root_path=None,
+        flag="train",
+        size=None,
+        features="M",
+        data_path=None,
+        station="Aotizhongxin",
+        target="PM2.5",
+        scale=True,
+        timeenc=0,
+        freq="h",
+        dataframe=None,
+        scaler=None,
+    ):
+        if size is None:
+            self.seq_len = 96
+            self.label_len = 48
+            self.pred_len = 96
+        else:
+            self.seq_len = size[0]
+            self.label_len = size[1]
+            self.pred_len = size[2]
+
+        assert flag in ["train", "test", "val"]
+        type_map = {"train": 0, "val": 1, "test": 2}
+        self.set_type = type_map[flag]
+
+        self.features = features
+        self.target = target
+        self.scale = scale
+        self.timeenc = timeenc
+        self.freq = freq
+
+        self.root_path = root_path
+        self.data_path = data_path
+        self.station = station
+
+        if dataframe is not None:
+            self._build_from_dataframe(dataframe, scaler)
+        else:
+            frame, fitted_scaler = load_beijing_dataframe(
+                root_path=root_path,
+                data_path=data_path,
+                station=station,
+                flag=flag,
+                seq_len=self.seq_len,
+                pred_len=self.pred_len,
+                features=features,
+                target=target,
+                scale=scale,
+                timeenc=timeenc,
+                freq=freq,
+            )
+            self._build_from_dataframe(frame, fitted_scaler)
+
+    def __getitem__(self, index):
+        s_begin = index
+        s_end = s_begin + self.seq_len
+        r_begin = s_end - self.label_len
+        r_end = r_begin + self.label_len + self.pred_len
+
+        seq_x = self.data_x[s_begin:s_end]
+        seq_y = self.data_y[r_begin:r_end]
+        seq_x_mark = self.data_stamp[s_begin:s_end]
+        seq_y_mark = self.data_stamp[r_begin:r_end]
+
+        return seq_x, seq_y, seq_x_mark, seq_y_mark
+
+    def __len__(self):
+        return len(self.data_x) - self.seq_len - self.pred_len + 1
+
+    def inverse_transform(self, data):
+        return self.scaler.inverse_transform(data)
+
+
+def get_beijing_dataset(
+    root_path=None,
+    station=None,
+    data_path=None,
+    seq_len=96,
+    label_len=48,
+    pred_len=96,
+    features="M",
+    target="PM2.5",
+    scale=True,
+    timeenc=0,
+    freq="h",
+):
+    """
+    Load train, val, and test Dataset_Beijing lists for one station, a list of stations,
+    or all 12 Beijing stations (when `station` is None or 'all' and `data_path` is None).
+    """
+    resolved_root = _resolve_beijing_root_path(root_path)
+    size = [seq_len, label_len, pred_len]
+
+    if data_path is not None:
+        targets = [(station or os.path.splitext(os.path.basename(data_path))[0], data_path)]
+    elif station is None or (isinstance(station, str) and station.lower() == "all"):
+        targets = [(s, None) for s in BEIJING_STATIONS]
+    elif isinstance(station, str):
+        targets = [(station, None)]
+    else:
+        targets = [(s, None) for s in station]
+
+    train_datasets, val_datasets, test_datasets = [], [], []
+    for st, dp in targets:
+        common_kwargs = dict(
+            root_path=resolved_root,
+            size=size,
+            features=features,
+            data_path=dp,
+            station=st,
+            target=target,
+            scale=scale,
+            timeenc=timeenc,
+            freq=freq,
+        )
+        train_datasets.append(Dataset_Beijing(flag="train", **common_kwargs))
+        val_datasets.append(Dataset_Beijing(flag="val", **common_kwargs))
+        test_datasets.append(Dataset_Beijing(flag="test", **common_kwargs))
+
+    label = "Beijing" if len(targets) > 1 else f"Beijing ({targets[0][0]})"
+    print(f"{label} stations loaded:", len(train_datasets))
+    print(f"{label} training windows:", sum(len(d) for d in train_datasets))
+    print(f"{label} validation windows:", sum(len(d) for d in val_datasets))
+    print(f"{label} test windows:", sum(len(d) for d in test_datasets))
+
+    return train_datasets, val_datasets, test_datasets
+
+
+def get_beijing_client_datasets(
+    root_path=None,
+    stations=None,
+    num_clients=None,
+    seq_len=96,
+    label_len=48,
+    pred_len=96,
+    features="M",
+    target="PM2.5",
+    scale=True,
+    timeenc=0,
+    freq="h",
+    flag="train",
+):
+    """
+    Return per-client Dataset_Beijing objects where each monitoring station is one FL client.
+    Defaults to all 12 Beijing stations when `stations` and `num_clients` are omitted.
+    """
+    resolved_root = _resolve_beijing_root_path(root_path)
+    selected_stations = list(BEIJING_STATIONS if stations is None else stations)
+
+    if num_clients is not None:
+        if num_clients < 1:
+            raise ValueError("num_clients must be >= 1.")
+        if num_clients > len(selected_stations):
+            raise ValueError(
+                f"Requested num_clients={num_clients}, but only {len(selected_stations)} "
+                f"stations are available (1 station = 1 client)."
+            )
+        selected_stations = selected_stations[:num_clients]
+
+    size = [seq_len, label_len, pred_len]
+    client_datasets = [
+        Dataset_Beijing(
+            root_path=resolved_root,
+            flag=flag,
+            size=size,
+            features=features,
+            station=station,
+            target=target,
+            scale=scale,
+            timeenc=timeenc,
+            freq=freq,
+        )
+        for station in selected_stations
+    ]
+    print(
+        f"Beijing: {len(client_datasets)} station clients "
+        f"-> {len(client_datasets[0])} windows per client ({flag})"
     )
     return client_datasets
 

@@ -9,7 +9,13 @@ from ts_inverse.models.iTransformer import Model as iTransformer
 from ts_inverse.models.Transformer import Model as Transformer
 
 import os
+from pathlib import Path
 username = os.getenv("USER")
+
+# Change this to ETTh1/ETTh2/ETTm1/ETTm2 to reuse the same experiment controls.
+dataset_name = "Beijing"
+is_beijing = dataset_name in {"Beijing", "BeijingMultiSiteAirQuality"}
+property_channel = "PM2.5" if is_beijing else "HUFL"
 
 data_path_dict = {
     "ejk5818": "/scratch/ejk5818/ts-inverse/data/ETT-small/",
@@ -20,8 +26,8 @@ data_path_dict = {
 if torch.cuda.is_available():
     # Get the current device
     torch.set_float32_matmul_precision('high')
-    device = torch.cuda.current_device()
-    print(f"Using CUDA device: {torch.cuda.get_device_name(device)}")
+    device = 'cuda'
+    print(f"Using CUDA device: {torch.cuda.get_device_name(torch.cuda.current_device())}")
 else:
     device = 'cpu'
     print("CUDA is not available")
@@ -63,6 +69,9 @@ def start_multi_process(g_config, a_config, d_config, m_config, pool_size):
                         "input_size": d_config["observation_days"],
                         "output_size": d_config["future_days"],
                     }
+                    if d_config["dataset"] in {"Beijing", "BeijingMultiSiteAirQuality", "ETTh1", "ETTh2", "ETTm1", "ETTm2"}:
+                        # Preserve dataset features="M"/"MS"/"S" in the final config.
+                        fa_models_config.pop("features")
                     search_for_all_models_settings = list(grid_search_params(fa_models_config))
                     for fa_models_config in search_for_all_models_settings:
                         g_config['run_number'] = len(search_args)
@@ -82,7 +91,7 @@ global_config = {
     # 'seed': [10, 43, 28, 80, 71], # 28, 80, 71],
     'seed': [43], # 28, 80, 71],
     'batch_size': [1, 2, 4, 8, 16, 32, 64, 128][6:7],
-    'device': 'cuda',
+    'device': device,
     'verbose': True,
     'pool_size': 1,
     'run_number': -1,
@@ -93,7 +102,7 @@ global_config = {
     'number_of_batches': 8,
     # Use "property_percentiles" to attack batches spanning the property scores.
     'attack_batch_sampling': 'property_percentiles',
-    'attack_sampling_target_channel': 'HUFL',
+    'attack_sampling_target_channel': property_channel,
     'attack_sampling_threshold': 0.5,
     'attack_sampling_duration': 1,
     'attack_sampling_candidate_batches': None,  # Score all available full batches.
@@ -112,7 +121,7 @@ global_config = {
 
     # Train/check a weights-only gradient measurement on auxiliary data first.
     "poison_global_model": [True],
-    "poison_target_channel": "HUFL",  # CSV channel name or zero-based input index.
+    "poison_target_channel": property_channel,  # Channel name or zero-based input index.
     "poison_auxiliary_split": "test",  # "test" or "val"; benign data stays intact.
     "poison_feasibility_only": False,  # Stop after held-out validation; no inversion.
     "update_model": False,
@@ -128,9 +137,8 @@ global_config = {
     "poison_property_duration": 1,
 
     "poison_strategy": "fixed_projection",
-    "poison_target_channel": "HUFL",
     "poison_gradient_coordinates": [[
-        {"channel": "HUFL", "hidden_coordinate": j}
+        {"channel": property_channel, "hidden_coordinate": j}
         for j in [0, 8, 16, 24]
     ]],
     "poison_ensemble_loss_weight": 0.5,
@@ -146,7 +154,7 @@ global_config = {
     "fl_poison_optimizer": "adam",
     # Optional; default is 0.1:
     "fl_malicious_fraction": 0.4,
-    "fl_poison_local_steps": 10,
+    "fl_poison_local_steps": 5,
     "fl_poison_start_round": 1,
     "fl_poison_learning_rate": 1e-3,
 
@@ -155,6 +163,7 @@ global_config = {
     "fl_poison_benign_remainder": False,  # no copied benign coordinates
     "fl_poison_delta_cosine_weight": 1.0,  # experimental coefficients, not calibrated
     "fl_poison_delta_l2_weight": 1.0,  # Euclidean distance (not squared)
+    "attack_client_id": None,  # Beijing: first honest station; or choose 0 through 11.
 }
 
 attack_config = [
@@ -243,13 +252,15 @@ attack_config = [
 
 dataset_config = [
     {
-        "dataset": "ETTh1",
-        "root_path": data_path_dict[username] if username in data_path_dict else None,
+        "dataset": dataset_name,
+        "root_path": (str(Path(__file__).resolve().parents[1] / "data" / "BeijingMultiSiteAirQuality")
+                      if is_beijing else data_path_dict.get(username)),
+        "num_clients": 12 if is_beijing else 10,
         "seq_len": 96,
         "label_len": 48,
         "pred_len": 96,
         "features": "M",
-        "target": "OT",
+        "target": "PM2.5" if is_beijing else "OT",
         "scale": True,
         "timeenc": 0,
         "freq": "h",
@@ -263,6 +274,13 @@ model_config = [
     {
         # "_model": iTransformer,
         "_model": Transformer,
+        # Beijing input/output channels and horizons are derived by the worker.
+        "d_model": 256,
+        "d_ff": 256,
+        "n_heads": 8,
+        "e_layers": 2,
+        "d_layers": 1,
+        "dropout": 0.1,
         "_attack_step_multiplier": 1,
     }
 ]
@@ -271,4 +289,5 @@ print("Trend:",attack_config[0]['trend_term'])
 print("Periodicity:",attack_config[0]['periodicity_term'])
 
 
-start_multi_process(global_config, attack_config, dataset_config, model_config, global_config['pool_size'])
+if __name__ == "__main__":
+    start_multi_process(global_config, attack_config, dataset_config, model_config, global_config['pool_size'])

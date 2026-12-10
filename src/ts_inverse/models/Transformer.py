@@ -19,28 +19,18 @@ class Model(nn.Module):
     """
     name = "Transformer"
 
-    def __init__(self):
+    def __init__(self, enc_in=7, dec_in=None, c_out=None, seq_len=96, pred_len=96,
+                 d_model=256, d_ff=256, e_layers=2, d_layers=1, n_heads=8,
+                 factor=1, dropout=0.1, embed="fixed", freq="h", activation="gelu",
+                 output_attention=False):
         super(Model, self).__init__()
         self.extra_info = {}
-        self.seq_len = 96
-        self.pred_len = 96
-        self.output_attention = False
-
-        # Multivariate forecasting: preserve all seven channels.
-        self.enc_in = 7
-        self.dec_in = 7
-        self.c_out = 7
-
-        d_model = 256
-        d_ff = 256
-        e_layers = 2
-        d_layers = 1
-        n_heads = 8
-        factor = 1
-        dropout = 0.1
-        embed = "fixed"
-        freq = "h"
-        activation = "gelu"
+        self.seq_len = seq_len
+        self.pred_len = pred_len
+        self.output_attention = output_attention
+        self.enc_in = enc_in
+        self.dec_in = enc_in if dec_in is None else dec_in
+        self.c_out = enc_in if c_out is None else c_out
 
         self.enc_embedding = DataEmbedding(
             self.enc_in, d_model, embed, freq, dropout
