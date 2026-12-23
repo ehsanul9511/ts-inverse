@@ -6,6 +6,10 @@
 
 This repository contains the code written for [TS-Inverse: A Gradient Inversion Attack Tailored for Federated Time Series Forecasting Models](https://arxiv.org/abs/2503.20952) which has been accepted for the [3rd IEEE Conference on Secure and Trustworthy Machine Learning (SaTML)](https://satml.org/)
 
+## Research context
+
+The current poisoning-based property inference experiment is academic research using the publicly available ETT dataset, intended for publication at security and privacy venues. Its purpose is to identify machine-learning privacy vulnerabilities and inform safer deployment. This context should accompany future work on this experiment; it does not assert that every possible use of the techniques is harmless or exempt from review.
+
 ## TS-Inverse Steps:
 
 ![TS-Inverse](images/ts-inverse_framework.png)

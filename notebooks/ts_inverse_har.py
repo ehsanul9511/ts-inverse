@@ -85,8 +85,8 @@ def start_multi_process(g_config, a_config, d_config, m_config, pool_size):
 
 
 global_config = {
-    # 'logger_service': 'wandb',
-    'logger_service': 'none',
+    'logger_service': 'wandb',
+    # 'logger_service': 'none',
     'experiment_name': 'ts-inverse_batch1_without_target_reconst_12-6-2024',
     # 'seed': [10, 43, 28, 80, 71], # 28, 80, 71],
     'seed': [43], # 28, 80, 71],
@@ -151,18 +151,19 @@ global_config = {
     "flame_sigma": 0.0001,
 
     "fl_poisoning_enabled": True,
-    "fl_poison_optimizer": "adam",
+    "fl_poison_optimizer": "sgd",
     # Optional; default is 0.1:
     "fl_malicious_fraction": 0.4,
-    "fl_poison_local_steps": 5,
-    "fl_poison_start_round": 1,
-    "fl_poison_learning_rate": 1e-3,
+    "fl_poison_local_steps": 1,
+    "fl_poison_start_round": 4,
+    "fl_poison_learning_rate": 1e-2,
+    "fl_poison_affine_calibration": True,
 
     "fl_poison_forecasting_loss_weight": 0.0,  # temporarily optimize only the property loss
     "fl_poison_update_fraction": None,  # no sparsity mask
     "fl_poison_benign_remainder": False,  # no copied benign coordinates
-    "fl_poison_delta_cosine_weight": 1.0,  # experimental coefficients, not calibrated
-    "fl_poison_delta_l2_weight": 1.0,  # Euclidean distance (not squared)
+    "fl_poison_delta_cosine_weight": 0.5,  # experimental coefficients, not calibrated
+    "fl_poison_delta_l2_weight": 0.0,  # Euclidean distance (not squared)
     "attack_client_id": None,  # Beijing: first honest station; or choose 0 through 11.
 }
 

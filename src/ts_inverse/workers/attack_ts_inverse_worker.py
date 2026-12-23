@@ -1,3 +1,4 @@
+import math
 import os
 import json
 import hashlib
@@ -1925,7 +1926,10 @@ class AttackTSInverseWorker(Worker):
             else:
                 residual = output[..., loss_channel] - targets[..., loss_channel]
             gradient_contribution = (2.0 / K) * (residual * h).mean(dim=1)
-            s = (gradient_contribution - beta) / alpha
+            # FL optimization uses raw gradient units; observation/evaluation
+            # callers retain the affine property decoder by default.
+            s = (gradient_contribution if setup.get("measurement_units") == "gradient"
+                 else (gradient_contribution - beta) / alpha)
         return output, targets, h, phi, s
 
 
@@ -2682,6 +2686,94 @@ class AttackTSInverseWorker(Worker):
             collate_fn=tr_dataloader.collate_fn, generator=torch.Generator().manual_seed(seed),
         )
 
+    @staticmethod
+    def _align_sgd_step(parameters, reference, learning_rate, weight):
+        """Apply a cosine-penalty descent step to the proposed update direction.
+
+        Preserve the SGD update norm. Backtracking prevents a large penalty
+        weight from worsening alignment. No additional local optimizer step.
+        """
+        with torch.no_grad():
+            updates = [-learning_rate * p.grad for p in parameters]
+            refs = [v.detach() for v in reference]
+            norm = torch.linalg.vector_norm(torch.stack([v.norm() for v in updates]))
+            ref_norm = torch.linalg.vector_norm(torch.stack([v.norm() for v in refs]))
+            result = dict(active=0., cosine_before=None, cosine_after=None,
+                          update_norm_before=norm.item(), update_norm_after=norm.item(),
+                          directional_correction_norm=0.)
+            if weight == 0 or norm.item() <= 1e-12 or ref_norm.item() <= 1e-12:
+                return result
+            direction = [v / norm for v in updates]
+            target = [v / ref_norm for v in refs]
+            cosine = sum((u * r).sum() for u, r in zip(direction, target)).clamp(-1., 1.)
+            # Negative cosine gradient on the unit sphere: r - (u.r)u.
+            tangent = [r - cosine * u for u, r in zip(direction, target)]
+            step_size = weight
+            corrected = updates
+            after = cosine
+            for _ in range(32):
+                candidate = [u + step_size * t for u, t in zip(direction, tangent)]
+                candidate_norm = torch.linalg.vector_norm(torch.stack([v.norm() for v in candidate]))
+                if candidate_norm.item() > 1e-12 and torch.isfinite(candidate_norm):
+                    candidate = [v / candidate_norm for v in candidate]
+                    alignment = sum((u * r).sum() for u, r in zip(candidate, target)).clamp(-1., 1.)
+                    if alignment >= cosine:
+                        corrected = [norm * v for v in candidate]
+                        after = alignment
+                        break
+                step_size *= .5
+            for parameter, update in zip(parameters, corrected):
+                parameter.grad.copy_(-update / learning_rate)
+            correction_norm = torch.linalg.vector_norm(torch.stack([
+                (new - old).norm() for new, old in zip(corrected, updates)])).item()
+            result.update(active=1., cosine_before=cosine.item(), cosine_after=after.item(),
+                          update_norm_after=torch.linalg.vector_norm(torch.stack([v.norm() for v in corrected])).item(),
+                          directional_correction_norm=correction_norm)
+            return result
+
+    @staticmethod
+    def _property_objective_gradient_diagnostics(property_loss, euclidean_loss, parameters, weight):
+        """Inspect objective derivatives without writing .grad; before sparse masking."""
+        property_gradients = torch.autograd.grad(property_loss, parameters, retain_graph=True, allow_unused=True)
+        penalty_gradients = (torch.autograd.grad(euclidean_loss, parameters, retain_graph=True, allow_unused=True)
+                             if euclidean_loss is not None and euclidean_loss.requires_grad else [None] * len(parameters))
+        property_sq = penalty_sq = dot = 0.
+        for left, right in zip(property_gradients, penalty_gradients):
+            if left is not None:
+                property_sq += left.detach().double().square().sum().item()
+            if right is not None:
+                penalty_sq += right.detach().double().square().sum().item()
+            if left is not None and right is not None:
+                dot += (left.detach().double() * right.detach().double()).sum().item()
+        property_norm, penalty_norm = math.sqrt(property_sq), math.sqrt(penalty_sq)
+        cosine = (float(np.clip(dot / (property_norm * penalty_norm), -1., 1.))
+                  if property_norm > 0 and penalty_norm > 0 else None)
+        return dict(property_gradient_norm=property_norm, euclidean_gradient_norm=penalty_norm,
+                    weighted_euclidean_gradient_norm=weight * penalty_norm,
+                    property_euclidean_gradient_cosine=cosine,
+                    weighted_euclidean_to_property_ratio=(weight * penalty_norm / property_norm
+                                                         if property_norm > 0 else None),
+                    euclidean_weight=weight, gradient_scope='trainable_parameters_before_sparse_mask')
+
+    @staticmethod
+    def _benign_gradient_statistics(observations, coordinates, percentiles):
+        """Summarize observed batch-mean gradients, without using property labels."""
+        if not observations:
+            return {'count': 0, 'per_coordinate': [], 'pooled': None}
+        values = np.asarray([row['gradients'] for row in observations], dtype=np.float64)
+        if values.shape != (len(observations), len(coordinates)) or not np.isfinite(values).all():
+            raise ValueError('Warmup gradients must be finite and match measurement coordinates.')
+
+        def summarize(array):
+            low, high = np.percentile(array, percentiles)
+            return dict(count=int(array.size), mean=float(array.mean()), std=float(array.std()),
+                        minimum=float(array.min()), maximum=float(array.max()),
+                        lower_quantile=float(low), upper_quantile=float(high))
+
+        return {'count': len(observations), 'pooled': summarize(values.reshape(-1)),
+                'per_coordinate': [dict(coordinate=coordinate, **summarize(values[:, q]))
+                                   for q, coordinate in enumerate(coordinates)]}
+
     def run_federated_training(self, model, model_train_loader, model_val_loader, config,
                                num_rounds, malicious_poisoning=False):
         """Shared-loader FL with FedAvg or attachment-style FLAME on model deltas.
@@ -2829,8 +2921,9 @@ class AttackTSInverseWorker(Worker):
                 raise ValueError('FL poisoning needs at least one malicious and one honest client.')
             seed = config.get('fl_poison_seed', config.get('seed', 0))
             malicious_ids = set(np.random.default_rng(seed).choice(clients, count, replace=False).tolist())
-            poison_steps = config.get('fl_poison_local_steps', config.get('local_steps', 1))
+            poison_steps = config.get('fl_poison_local_steps', 1)
             poison_optimizer = config.get('fl_poison_optimizer', 'sgd')
+            log_diagnostics = config.get('fl_poison_diagnostics', True)
             poison_start_round = config.get('fl_poison_start_round', 1)
             if config.get('fl_poison_mix_enabled', False):
                 raise ValueError('Update mixing was removed. Remove fl_poison_mix_enabled/fl_poison_mix_weight '
@@ -2858,6 +2951,22 @@ class AttackTSInverseWorker(Worker):
                 raise ValueError('fl_poison_optimizer must be sgd or adam.')
             if type(poison_start_round) is not int or poison_start_round < 1:
                 raise ValueError('fl_poison_start_round must be a positive integer (rounds start at 1).')
+            calibrate = config.get('fl_poison_affine_calibration', False)
+            if type(calibrate) is not bool:
+                raise ValueError('fl_poison_affine_calibration must be boolean.')
+            quantiles = config.get('fl_poison_calibration_percentiles', [5., 95.])
+            min_span = config.get('fl_poison_calibration_min_span', 1e-8)
+            if calibrate:
+                if poison_start_round <= 1:
+                    raise ValueError('Affine calibration requires honest warmup: fl_poison_start_round > 1.')
+                if (not isinstance(quantiles, (list, tuple)) or len(quantiles) != 2
+                        or any(isinstance(v, bool) or not isinstance(v, (int, float))
+                               or not np.isfinite(v) for v in quantiles)
+                        or not 0 <= quantiles[0] < quantiles[1] <= 100):
+                    raise ValueError('Calibration percentiles must satisfy 0 <= lower < upper <= 100.')
+                if (isinstance(min_span, bool) or not isinstance(min_span, (int, float))
+                        or not np.isfinite(min_span) or min_span <= 0):
+                    raise ValueError('fl_poison_calibration_min_span must be finite and positive.')
             poison_lr = config.get('fl_poison_learning_rate', config.get('poison_train_learning_rate', config.get('local_lr', 1e-3)))
             poison_size = config.get('fl_poison_batch_size', config.get('poison_train_batch_size', config.get('model_train_batch_size', 32)))
             eval_batches = config.get('fl_poison_eval_batches', config.get('poison_validation_batches', 8))
@@ -2879,13 +2988,22 @@ class AttackTSInverseWorker(Worker):
                           fl_poison_local_steps=poison_steps, fl_poison_learning_rate=poison_lr,
                           fl_poison_optimizer=poison_optimizer, fl_poison_start_round=poison_start_round,
                           fl_poison_forecasting_loss_weight=forecasting_weight,
+                          property_loss_units='gradient',
                           fl_poison_update_fraction=sparse_fraction,
                           fl_poison_benign_remainder=use_benign_remainder,
                           fl_poison_delta_cosine_weight=cosine_weight, fl_poison_delta_l2_weight=l2_weight,
+                          cosine_penalty_target=('norm_preserving_sgd_direction_correction' if poison_optimizer == 'sgd'
+                                                 else 'accumulated_model_delta'),
                           training_stages=[["local_joint_loss_steps", poison_steps]])
             for key in ['feature_epochs', 'measurement_epochs']:
                 design.pop(key, None)
             setup['metadata'] = design
+            design.update(a=1. / setup['alpha'], b=-setup['beta'] / setup['alpha'])
+            if calibrate:
+                calibration = dict(status='collecting', source='observed_benign_first_step_mean_mse_gradients',
+                                   warmup_rounds=poison_start_round - 1, percentiles=list(quantiles),
+                                   min_span=min_span, observations=[], statistics=None)
+                report['affine_calibration'] = calibration
             auxiliary = DataLoader(setup['preparation'], batch_size=poison_size, shuffle=True,
                                    generator=torch.Generator().manual_seed(seed))
             auxiliary_iterator = iter(auxiliary)
@@ -2919,18 +3037,22 @@ class AttackTSInverseWorker(Worker):
             print(f'[{aggregation_label} poison] requested fraction={fraction:g}, count={count}/{clients}, realized={count / clients:g}, IDs={sorted(malicious_ids)}', flush=True)
             print(f'[{aggregation_label} poison] local optimizer={poison_optimizer}; starts at round {poison_start_round}. '
                   'Before that, all clients use honest forecasting SGD. Local optimizer state resets for each client each round.', flush=True)
+            if cosine_weight > 0 and poison_optimizer == 'sgd':
+                print(f'[{aggregation_label} poison] cosine weight={cosine_weight:g}: norm-preserving correction of the proposed SGD direction; '
+                      'reported total_loss excludes this separate direction correction.', flush=True)
             print(f'[{aggregation_label} poison] joint loss = property loss + {forecasting_weight:g} * forecasting MSE; '
+                  'property loss is MSE in raw gradient units against alpha * property + beta; '
                   'one model in eval mode with its projection frozen.', flush=True)
 
-        def evaluate_property(round_index):
+        def evaluate_property(round_index, source_model=None, stage="after_aggregation", client_id=None):
             # One designated malicious client observes ordinary MSE gradients on
             # its held-out auxiliary data using a fresh copy of the global model.
             # This copy is never trained or submitted to aggregation.
-            evaluation_model = deepcopy(model)
+            evaluation_model = deepcopy(model if source_model is None else source_model)
             evaluation_model.eval()
             observations = []
             print(f'[{aggregation_label} property] round={round_index}/{num_rounds} evaluator_client={evaluator_client} '
-                  f'held-out batches={len(evaluation_batches)}; ordinary mean-MSE gradients, no local updates.', flush=True)
+                  f'stage={stage} client={client_id} held-out batches={len(evaluation_batches)}; ordinary mean-MSE gradients, no local updates.', flush=True)
             for batch_number, batch in enumerate(evaluation_batches):
                 loss, _ = forward_loss(evaluation_model, batch)
                 gradients = torch.autograd.grad(loss, [p for p in evaluation_model.parameters() if p.requires_grad])
@@ -2945,21 +3067,45 @@ class AttackTSInverseWorker(Worker):
                 per_coordinate.append({'coordinate': coordinate, 'mae': float(np.abs(e).mean()),
                                        'rmse': float(np.sqrt(np.square(e).mean())), 'bias': float(e.mean())})
             return {'round': round_index, 'evaluator_client_id': evaluator_client,
+                    'stage': stage, 'model_client_id': client_id,
+                    'affine': {key: design[key] for key in ('alpha', 'beta', 'a', 'b')},
+                    'calibration_status': calibration['status'] if calibrate else 'manual',
                     'mae': float(np.abs(errors).mean()), 'rmse': float(np.sqrt(np.square(errors).mean())),
                     'beats_constant': float(np.abs(errors).mean()) < float(np.mean([r['constant_error'] for r in observations])),
                     'constant_mae': float(np.mean([r['constant_error'] for r in observations])),
                     'coordinate_errors': per_coordinate, 'rows': observations}
 
         if malicious_poisoning:
-            report['initial_property_evaluation'] = evaluate_property(0)
+            report['initial_property_evaluation'] = evaluate_property(0, stage='initial')
             path.write_text(json.dumps(report, indent=2) + '\n')
         iterator = iter(model_train_loader)
         station_iterators = [iter(loader) for loader in self.client_dataloaders] if station_clients else None
         for round_number in range(num_rounds):
             poison_active = malicious_poisoning and round_number + 1 >= poison_start_round
+            if malicious_poisoning and calibrate and poison_active and calibration['status'] == 'collecting':
+                stats = calibration['statistics']
+                if stats is None or stats['count'] < 2:
+                    raise ValueError('Affine calibration requires at least two benign batch observations.')
+                low, high = stats['pooled']['lower_quantile'], stats['pooled']['upper_quantile']
+                alpha, beta = high - low, low
+                if not np.isfinite(alpha) or alpha <= min_span:
+                    raise ValueError('Benign gradient range is too small for stable affine calibration; '
+                                     'collect more varied observations or use manual coefficients.')
+                setup.update(alpha=alpha, beta=beta)
+                design.update(alpha=alpha, beta=beta, a=1. / alpha, b=-beta / alpha)
+                config.update(poison_gradient_scale=alpha, poison_gradient_offset=beta)
+                calibration.update(status='frozen', frozen_before_round=round_number + 1,
+                                   coefficients={key: design[key] for key in ('alpha', 'beta', 'a', 'b')})
+                print(f'[{aggregation_label} calibration] frozen alpha={alpha:g}, beta={beta:g}; '
+                      f'property = {design["a"]:g} * gradient + {design["b"]:g}', flush=True)
             start = {name: value.detach().clone() for name, value in model.state_dict().items()}
             submissions, sizes, honest_losses, poison_losses = [], [], [], []
             joint_diagnostics = []
+            gradient_diagnostics = []
+            cosine_step_diagnostics = []
+            local_property_evaluations = []
+            before_local = (evaluate_property(round_number + 1, stage='before_local_training')
+                            if poison_active and log_diagnostics else None)
             for client in range(clients):
                 if station_clients:
                     try:
@@ -3009,37 +3155,49 @@ class AttackTSInverseWorker(Worker):
                             local_optimizer = torch.optim.Adam(parameters, lr=poison_lr)
                         else:
                             local_optimizer = torch.optim.SGD(parameters, lr=poison_lr)
-                        local_setup = dict(setup, projection=projection)
+                        local_setup = dict(setup, projection=projection, measurement_units='gradient')
                         budget = setup['rho']
                         constraints = [(p, start[name], budget * max(start[name].norm().item(), 1e-12)) for name, p in upstream] if budget is not None else []
                         delta_diagnostics = {}
+                        objective_terms = {}
                         def local_objectives(poison_batch):
-                            outputs, targets, _, phi, s = self._property_measurement_batch(local, poison_batch, local_setup, captured)
+                            outputs, targets, _, phi, gradient = self._property_measurement_batch(local, poison_batch, local_setup, captured)
                             forecasting_loss = F.mse_loss(outputs, targets)
+                            gradient_target = setup['alpha'] * phi + setup['beta']
                             if setup['multi']:
-                                individual_loss = F.mse_loss(s, phi[:, None].expand_as(s))
-                                ensemble_loss = F.mse_loss(s.mean(1), phi)
+                                individual_loss = F.mse_loss(gradient, gradient_target[:, None].expand_as(gradient))
+                                ensemble_loss = F.mse_loss(gradient.mean(1), gradient_target)
                                 property_loss = ((1 - setup['ensemble_weight']) * individual_loss
                                                  + setup['ensemble_weight'] * ensemble_loss)
                             else:
-                                property_loss = F.mse_loss(s, phi)
+                                property_loss = F.mse_loss(gradient, gradient_target)
                                 individual_loss = ensemble_loss = property_loss
                             weighted_forecasting_loss = forecasting_weight * forecasting_loss
                             # Zero retains the exact property-only optimization graph.
                             loss = property_loss if forecasting_weight == 0 else property_loss + weighted_forecasting_loss
+                            objective_terms['euclidean'] = None
                             if regularize_delta:
                                 cosine_loss, l2_loss = loss.new_zeros(()), loss.new_zeros(())
                                 cosine_valid = False
                                 if previous_benign_delta is not None:
                                     cosine_loss, l2_loss, cosine_valid = delta_distances(local, start, previous_benign_delta)
-                                    loss = loss + cosine_weight * cosine_loss + l2_weight * l2_loss
+                                    # Build the base objective first; avoid a circular
+                                    # dependence on the cosine penalty itself.
+                                    if l2_weight > 0:
+                                        loss = loss + l2_weight * l2_loss
+                                        objective_terms['euclidean'] = l2_loss
+                                    # SGD controls the direction after backward, once
+                                    # the proposed step is available. Adam retains
+                                    # its accumulated-delta loss formulation.
+                                    if cosine_weight > 0 and poison_optimizer != 'sgd':
+                                        loss = loss + cosine_weight * cosine_loss
                                 delta_diagnostics.update(delta_cosine_loss=cosine_loss.item(), delta_l2_loss=l2_loss.item(),
                                                          weighted_delta_cosine_loss=cosine_weight * cosine_loss.item(),
                                                          weighted_delta_l2_loss=l2_weight * l2_loss.item(),
                                                          delta_cosine_active=float(cosine_valid))
                             return forecasting_loss, property_loss, individual_loss, ensemble_loss, weighted_forecasting_loss, loss
 
-                        for _ in range(poison_steps):
+                        for local_step in range(poison_steps):
                             try:
                                 poison_batch = next(auxiliary_iterator)
                             except StopIteration:
@@ -3054,6 +3212,9 @@ class AttackTSInverseWorker(Worker):
                             selection_gradients = None
                             if sparse_fraction is not None and sparse_masks is None and forecasting_weight != 0:
                                 selection_gradients = torch.autograd.grad(property_loss, parameters, retain_graph=True)
+                            if log_diagnostics:
+                                step_gradient_diagnostics = self._property_objective_gradient_diagnostics(
+                                    property_loss, objective_terms['euclidean'], parameters, l2_weight)
                             loss.backward()
                             checked_gradients(local)
                             if sparse_fraction is not None:
@@ -3093,10 +3254,32 @@ class AttackTSInverseWorker(Worker):
                                     forecasting_loss, property_loss, individual_loss, ensemble_loss, weighted_forecasting_loss, loss = local_objectives(poison_batch)
                                     if not torch.isfinite(loss):
                                         raise RuntimeError('Non-finite malicious local objective after benign remainder.')
+                                    if log_diagnostics:
+                                        step_gradient_diagnostics = self._property_objective_gradient_diagnostics(
+                                            property_loss, objective_terms['euclidean'], parameters, l2_weight)
                                     loss.backward()
                                     checked_gradients(local)
                                 for name, p in upstream:
                                     p.grad.masked_fill_(~sparse_masks[name], 0.)
+                            if log_diagnostics:
+                                step_gradient_diagnostics.update(client_id=client, local_step=local_step + 1)
+                                gradient_diagnostics.append(step_gradient_diagnostics)
+                                print(f'[{aggregation_label} objective gradients] round={round_number + 1} '
+                                      f'{step_gradient_diagnostics}', flush=True)
+                            if poison_optimizer == 'sgd' and cosine_weight > 0:
+                                alignment = self._align_sgd_step(
+                                    parameters, [previous_benign_delta[name] for name, _ in upstream],
+                                    poison_lr, cosine_weight) if previous_benign_delta is not None else dict(
+                                        active=0., cosine_before=None, cosine_after=None,
+                                        update_norm_before=None, update_norm_after=None, directional_correction_norm=0.)
+                                delta_diagnostics.update(
+                                    delta_cosine_active=alignment['active'],
+                                    delta_cosine_loss=(1 - alignment['cosine_before']) if alignment['cosine_before'] is not None else 0.,
+                                    weighted_delta_cosine_loss=cosine_weight * (1 - alignment['cosine_before']) if alignment['cosine_before'] is not None else 0.)
+                                print(f'[{aggregation_label} cosine step] round={round_number + 1} client={client} '
+                                      f'local_step={local_step + 1} reference_round={round_number if previous_benign_delta is not None else None} '
+                                      f'{alignment}', flush=True)
+                                cosine_step_diagnostics.append(dict(client_id=client, local_step=local_step + 1, **alignment))
                             local_optimizer.step()
                             with torch.no_grad():
                                 for p, center, radius in constraints:
@@ -3136,7 +3319,8 @@ class AttackTSInverseWorker(Worker):
                         print(f'[{aggregation_label} delta penalty] round={round_number + 1} client={client} '
                               f'reference_round={diagnostics["delta_reference_round"]}; '
                               f'cosine_active_steps={round(diagnostics["delta_cosine_active"] * poison_steps)}/{poison_steps}; '
-                              'cosine skipped for zero delta/reference; both penalties skipped without previous reference.', flush=True)
+                              f'target={design["cosine_penalty_target"]}; '
+                              'cosine requires a nonzero direction/reference; both penalties require a previous reference.', flush=True)
                     if sparse_fraction is not None:
                         diagnostics['selected_parameters'] = report['sparse_mask']['selected_parameters']
                         diagnostics['changed_parameters'] = 0
@@ -3162,17 +3346,32 @@ class AttackTSInverseWorker(Worker):
                         print(f'[{aggregation_label} remainder] round={round_number + 1} client={client} '
                               f'previous_honest_mean_round={diagnostics["benign_remainder_source_round"]}; '
                               f'full_submission_nonzero={diagnostics["submitted_changed_parameters"]}', flush=True)
+                    if log_diagnostics:
+                        local_evaluation = evaluate_property(round_number + 1, source_model=local,
+                                                             stage='after_local_training', client_id=client)
+                        local_property_evaluations.append(local_evaluation)
+                        print(f'[{aggregation_label} local property] round={round_number + 1} client={client} '
+                              f'before_MAE={before_local["mae"]:.9g} after_MAE={local_evaluation["mae"]:.9g} '
+                              f'before_RMSE={before_local["rmse"]:.9g} after_RMSE={local_evaluation["rmse"]:.9g}', flush=True)
                     joint_diagnostics.append(diagnostics)
                     print(f'[{aggregation_label} joint loss] round={round_number + 1}/{num_rounds} '
                           f'local-step means: {diagnostics}', flush=True)
                 else:
                     local.train()
                     local_optimizer = torch.optim.SGD(local.parameters(), lr=lr)
-                    for _ in range(steps):
+                    for local_step in range(steps):
                         local_optimizer.zero_grad(set_to_none=True)
                         loss, _ = forward_loss(local, batch)
                         loss.backward()
                         checked_gradients(local)
+                        if malicious_poisoning and calibrate and not poison_active and local_step == 0:
+                            # Observe the raw batch-mean gradient at the round-start model,
+                            # before SGD changes it. No labels or held-out evaluation data.
+                            gradient = dict(local.named_parameters())[design['weight_name']].grad
+                            coordinates = design.get('coordinates', [design.get('coordinate')])
+                            calibration['observations'].append(dict(
+                                round=round_number + 1, client_id=client, batch_size=int(batch[0].shape[0]),
+                                gradients=[float(gradient[k, j].detach()) for k, j in coordinates]))
                         local_optimizer.step()
                     honest_losses.append(loss.item())
                 submission = {name: value.detach().clone() for name, value in local.state_dict().items()}
@@ -3237,6 +3436,9 @@ class AttackTSInverseWorker(Worker):
                     if not torch.isfinite(averaged[name]).all():
                         raise ValueError(f'Non-finite FedAvg aggregate {name!r}.')
                 model.load_state_dict(averaged, strict=True)
+            if malicious_poisoning and calibrate and not poison_active:
+                calibration['statistics'] = self._benign_gradient_statistics(
+                    calibration['observations'], design.get('coordinates', [design.get('coordinate')]), quantiles)
             if malicious_poisoning:
                 # Evaluate immediately after every global update, before any
                 # forecasting validation or the next round's local training.
@@ -3258,6 +3460,19 @@ class AttackTSInverseWorker(Worker):
                                                     'aggregation': 'arithmetic_mean_raw_model_deltas'}
             if malicious_poisoning:
                 metrics['malicious_joint_objectives'] = joint_diagnostics
+                metrics['cosine_step_diagnostics'] = cosine_step_diagnostics
+                if poison_active and log_diagnostics:
+                    metrics['objective_gradient_diagnostics'] = gradient_diagnostics
+                    metrics['property_stage_evaluations'] = dict(
+                        before_local_training=before_local, after_local_training=local_property_evaluations)
+                    # The after-aggregation rows are stored in property_evaluation below.
+                    for local_evaluation in local_property_evaluations:
+                        print(f'[{aggregation_label} property stages] round={round_number + 1} '
+                              f'client={local_evaluation["model_client_id"]} '
+                              f'MAE before={before_local["mae"]:.9g} local={local_evaluation["mae"]:.9g} '
+                              f'aggregated={property_evaluation["mae"]:.9g}; '
+                              f'RMSE before={before_local["rmse"]:.9g} local={local_evaluation["rmse"]:.9g} '
+                              f'aggregated={property_evaluation["rmse"]:.9g}', flush=True)
             if aggregation == 'flame':
                 metrics['flame'] = flame_diagnostics
             if malicious_poisoning:
@@ -3284,8 +3499,12 @@ class AttackTSInverseWorker(Worker):
                      f'Requested malicious fraction: {fraction}; count: {count}/{clients}; realized: {count / clients}.', '',
                      f'Evaluator client: {evaluator_client}. Held-out auxiliary gradients are measured after every global update using a fresh global-model copy.', '',
                      f'Poisoning optimizer: {poison_optimizer}; first poisoning round: {poison_start_round}. Earlier rounds use honest training for every client.', '',
-                     f'Local objective: property loss + {forecasting_weight} * forecasting MSE + {cosine_weight} * delta cosine distance + {l2_weight} * delta Euclidean distance. The local projection stays frozen.', '',
+                     f'Local objective: gradient-unit property MSE + {forecasting_weight} * forecasting MSE + {l2_weight} * delta Euclidean distance. Cosine weight={cosine_weight}, method={design["cosine_penalty_target"]}; SGD applies cosine control to its proposed direction separately from total_loss. The local projection stays frozen.', '',
                      f'Training defense: none. Recorded-gradient defense: {config.get("defense_name", "none")}.', '',
+                     f'Affine decoding: property = {design["a"]} * gradient + {design["b"]}; '
+                     f'alpha={design["alpha"]}, beta={design["beta"]}. '
+                     f'Calibration: {calibration["status"] if calibrate else "manual"}. '
+                     'Per-evaluation coefficients and warmup gradient statistics are recorded in the JSON report.', '',
                      '| Round | Honest forecast loss | Malicious objective | Validation MSE | Property MAE | Property RMSE | Improved over previous |',
                      '|---:|---:|---:|---:|---:|---:|:---|']
             for r in report['rounds']:
