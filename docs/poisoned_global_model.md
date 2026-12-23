@@ -156,7 +156,7 @@ Forecasting utility is not preserved by this experiment.
 
 ## Auxiliary-only run
 
-The notebook `notebooks/ts_inverse_har.py` is configured to run this check and stop
+For an ETT auxiliary-only check, disable FL and set these options in `experiments/configs.py` to stop
 before client-gradient collection or reconstruction:
 
 ```python

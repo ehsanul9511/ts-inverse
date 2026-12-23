@@ -1,6 +1,6 @@
 # Property-percentile attack batch sampling
 
-Enable this in `notebooks/ts_inverse_har.py`:
+Enable this in `experiments/run_experiment.py`:
 
 ```python
 "attack_batch_sampling": "property_percentiles",
