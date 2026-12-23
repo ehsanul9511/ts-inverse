@@ -14,26 +14,30 @@ notebooks/*/*.toml
 notebooks/*/*.pkl
 
 .env
-data/*/*.zip
-data/*/*.csv
-data/*/*.tsf
-data/*/*.pt
-data/*/*.txt
-data/*
 *.txt
 media/*
-
-reconstructions/*
 *.npz
 *.csv
 *.png
 ideal_household_scripts/*
-
-models/*
-evaluation_results/*
-
-docs/*
-tests/*
-# !docs/poisoned_global_model.md
-# !tests/test_poisoned_global_model.py
-# !tests/test_client_property_inference.py
+/models/
+/evaluation_results/
+/reconstructions/
+/outputs/
+/out/
+/data_archive/
+/data/_evaluation/
+/data/_aux_datasets/*
+!/data/_aux_datasets/README.md
+/data/_model_dataset_gradients/*
+!/data/_model_dataset_gradients/README.md
+/data/**/*.zip
+/data/**/*.pt
+/data/**/*.tsf
+!/data/ETT-small/*.csv
+!/data/BeijingMultiSiteAirQuality/PRSA_Data_20130301-20170228/PRSA_Data_*.csv
+.venv/
+build/
+dist/
+.DS_Store
+.pytest_cache/

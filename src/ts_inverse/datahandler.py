@@ -1444,7 +1444,10 @@ def convert_tsf_to_dataframe(
 # Used for Flower Framework Client factory
 def get_dataset_df(dataset):
     def try_read_csv_in_paths(file_path, root_paths=["./", "./data", "../data", "../../data"]):
-        for root_path in root_paths:
+        project = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        roots = [os.getenv("TS_DATA_DIR") or os.path.join(project, "data"), *root_paths,
+                 os.path.join(project, "data_archive")]
+        for root_path in roots:
             try:
                 return pd.read_csv(
                     root_path + file_path,
@@ -1453,6 +1456,7 @@ def get_dataset_df(dataset):
                 )
             except FileNotFoundError:
                 pass
+        raise FileNotFoundError(f"Missing legacy dataset {file_path}. See data/README.md.")
 
     dataset_class = TimeSeriesDataSet
     if dataset == "london_smartmeter":

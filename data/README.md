@@ -1,3 +1,37 @@
+# Data for the current experiments
+
+A normal clone includes four ETT files and twelve Beijing station files, about 57.6 MB total. No conversion is necessary. The expected paths relative to this directory are
+
+```text
+ETT-small/{ETTh1,ETTh2,ETTm1,ETTm2}.csv
+BeijingMultiSiteAirQuality/PRSA_Data_20130301-20170228/PRSA_Data_<station>_20130301-20170228.csv
+```
+
+[SHA256SUMS](SHA256SUMS) lists the exact filenames and original byte hashes. Run `sha256sum -c SHA256SUMS` from this directory or use the setup check from the root. To keep the inputs elsewhere, point `TS_DATA_DIR` or `--data-dir` at the parent of both directories. Preserve line endings.
+
+## ETT
+
+Credit Haoyi Zhou and the [ETDataset contributors](https://github.com/zhouhaoyi/ETDataset), Electricity Transformer Dataset, associated with [Informer](https://arxiv.org/abs/2012.07436). The four CSVs are redistributed unchanged under the [upstream CC BY-ND 4.0 license](https://github.com/zhouhaoyi/ETDataset/blob/main/LICENSE). To restore a missing file, download its raw version from [ETT-small](https://github.com/zhouhaoyi/ETDataset/tree/main/ETT-small) and keep its original filename. For example, from the project root
+
+```bash
+mkdir -p data/ETT-small
+curl -fL https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTh1.csv -o data/ETT-small/ETTh1.csv
+```
+
+ETTh is hourly and ETTm is sampled every 15 minutes. Columns after date are HUFL, HULL, MUFL, MULL, LUFL, LULL and OT. The runner uses HUFL for the property and OT as the designated forecasting target, with multivariate forecasting. The loader uses chronological 12/4/4 blocks of 30 days, with preceding history available for validation and test windows. Standardization uses training statistics.
+
+## Beijing
+
+Credit Chen, S. (2017), [Beijing Multi-Site Air Quality](https://doi.org/10.24432/C5RK5G), UCI Machine Learning Repository, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The station CSVs are unchanged from the downloaded archive. To restore them, use the [UCI download](https://archive.ics.uci.edu/dataset/501/beijing+multi+site+air+quality+data), extract the outer archive, then extract `PRSA2017_Data_20130301-20170228.zip` under `data/BeijingMultiSiteAirQuality/`. Keep the station subdirectory shown above. Verify against the manifest.
+
+The experiment uses one client per station. PM2.5 is the default property and target. The other numeric channels are PM10, SO2, NO2, CO, O3, TEMP, PRES, DEWP, RAIN and WSPM. The [loader](../src/ts_inverse/datahandler.py) handles missing values and chronological splits of approximately 70% training, 10% validation and 20% testing. The federated worker standardizes with pooled training rows across stations. Do not standardize the CSVs manually.
+
+## Legacy files
+
+The original download and preprocessing notebooks are for historical experiments. The migration moved older datasets, archive files and miscellaneous Beijing files to the ignored `data_archive/` directory, preserving paths relative to `data/`. Git does not transfer this directory. Copy it separately for legacy experiments. The legacy CSV loader searches the archive as a fallback. To restore a dataset, move its directory back under `data/` after checking that the destination does not already exist. The optional `_evaluation` checkpoints and generated auxiliary caches are local only.
+
+## Historical dataset notes
+
 # Electricity 321 Hourly
 ## Source:
 [https://zenodo.org/records/4656140 (Electricity 321 Hourly)](https://zenodo.org/records/4656140) at Zenodo.

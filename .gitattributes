@@ -1,0 +1,2 @@
+data/ETT-small/*.csv -text
+data/BeijingMultiSiteAirQuality/**/*.csv -text
