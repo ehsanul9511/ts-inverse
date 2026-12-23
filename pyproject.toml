@@ -8,23 +8,37 @@ authors = [
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "pillow", "requests", "numpy", "scipy", "psutil", "tqdm", "einops", "reformer-pytorch",
+    "tzdata",
     "opacus",
     "matplotlib",
     "ipykernel",
     "scikit-learn",
-    "pandas",
+    "pandas<3",
     "plotly",
     "numba",
     "flwr[simulation]",
     "wandb",
     "python-dotenv",
     "openpyxl",
-    "pynvml",
+    "nvidia-ml-py",
     "notebook",
     "chardet",
     "seaborn",
-    "torch",
+    "torch>=2.6",
 ]
 
 [project.optional-dependencies]
 flame = ["hdbscan"]
+metrics = ["pycatch22"]
+models = ["timm"]
+logging = ["comet-ml", "clearml", "neptune<2"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["ts_inverse*", "pi_eval*"]
+exclude = ["ts_inverse.workers.archive*"]
