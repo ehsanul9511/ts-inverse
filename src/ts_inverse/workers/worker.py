@@ -27,7 +27,7 @@ class Worker:
         if "wandb" in config["logger_service"]:
             settings = wandb.Settings(disable_job_creation=True)
             wandb.init(
-                project=project_names["wandb"],
+                project=os.getenv("WANDB_PROJECT") or project_names["wandb"],
                 entity=os.getenv("WANDB_ENTITY"),
                 tags=tags,
                 name=name,

@@ -2,6 +2,7 @@ import os
 from copy import deepcopy
 import numpy as np
 import torch
+from ts_inverse.paths import cache_dir
 import torch.nn.functional as F
 import torch.optim.lr_scheduler as lr_scheduler
 from torch.utils.data import DataLoader, ConcatDataset, TensorDataset
@@ -113,8 +114,8 @@ class AttackLearningToInvertWorker(Worker):
 
         if "aux_dataset" in config and config["aux_dataset"] is not None:
             aux_dataset_config = config["aux_dataset"]
-            aux_trainset_path = f"../data/_aux_datasets/train_{aux_dataset_config['dataset']}_{len(aux_dataset_config['columns'])}_{aux_dataset_config['train_stride']}_{aux_dataset_config['observation_days']}_{aux_dataset_config['future_days']}_{aux_dataset_config['normalize']}.pt"
-            aux_valset_path = f"../data/_aux_datasets/val_{aux_dataset_config['dataset']}_{len(aux_dataset_config['columns'])}_{aux_dataset_config['train_stride']}_{aux_dataset_config['observation_days']}_{aux_dataset_config['future_days']}_{aux_dataset_config['normalize']}.pt"
+            aux_trainset_path = f"{cache_dir('_aux_datasets')}/train_{aux_dataset_config['dataset']}_{len(aux_dataset_config['columns'])}_{aux_dataset_config['train_stride']}_{aux_dataset_config['observation_days']}_{aux_dataset_config['future_days']}_{aux_dataset_config['normalize']}.pt"
+            aux_valset_path = f"{cache_dir('_aux_datasets')}/val_{aux_dataset_config['dataset']}_{len(aux_dataset_config['columns'])}_{aux_dataset_config['train_stride']}_{aux_dataset_config['observation_days']}_{aux_dataset_config['future_days']}_{aux_dataset_config['normalize']}.pt"
             if os.path.exists(aux_trainset_path) and os.path.exists(aux_valset_path):
                 aux_trainset = torch.load(aux_trainset_path)
                 aux_valset = torch.load(aux_valset_path)
@@ -227,7 +228,7 @@ class AttackLearningToInvertWorker(Worker):
 
             return "_".join(path_components) + ".pt"
 
-        folder_path = "../data/_model_dataset_gradients/"
+        folder_path = str(cache_dir("_model_dataset_gradients")) + "/"
         model_path = generate_model_path(config, folder_path, batch_number, model, aux_gi_t_dataloader)
         if os.path.exists(model_path) and config["load_lti_model"]:
             inversion_model.load_state_dict(torch.load(model_path))
@@ -926,7 +927,7 @@ def create_gradient_inversion_dataloader(
 ):
     model.to(config["device"])
 
-    folder_path = "../data/_model_dataset_gradients/"
+    folder_path = str(cache_dir("_model_dataset_gradients")) + "/"
     # Path where the dataset will be saved or loaded from
     dataset_path = f"{folder_path}grad_inputs_targets_dataset_{config['defense_name']}_{batch_number}_{model.name}_{'-'.join(map(str, model.features))}_{config['dataset']}_{len(aux_dataloader.dataset)}_{config['input_size']}_{config['output_size']}_{config['seed']}_{config['inversion_batch_size']}.pt"
 

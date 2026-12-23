@@ -20,6 +20,7 @@ import pandas as pd
 
 import numpy as np
 import torch
+from ts_inverse.paths import cache_dir
 import torch.nn as nn
 import torch.nn.functional as F
 from scipy.optimize import linear_sum_assignment
@@ -152,8 +153,11 @@ class AttackTSInverseWorker(Worker):
             worker_init_fn=seed_worker,
             generator=self.g,
         )
+        validation = ConcatSliceDataset(self.val_datasets)
+        if c.get("smoke_test", False):
+            validation = Subset(validation, range(min(16, len(validation))))
         self.val_dataloader = DataLoader(
-            ConcatSliceDataset(self.val_datasets),
+            validation,
             batch_size=1024,
             shuffle=False,
             worker_init_fn=seed_worker,
@@ -374,8 +378,8 @@ class AttackTSInverseWorker(Worker):
 
         if "aux_dataset" in config and config["aux_dataset"] is not None:
             aux_dataset_config = config["aux_dataset"]
-            aux_trainset_path = f"../data/_aux_datasets/train_{aux_dataset_config['dataset']}_{len(aux_dataset_config['columns'])}_{aux_dataset_config['train_stride']}_{aux_dataset_config['observation_days']}_{aux_dataset_config['future_days']}_{aux_dataset_config['normalize']}.pt"
-            aux_valset_path = f"../data/_aux_datasets/val_{aux_dataset_config['dataset']}_{len(aux_dataset_config['columns'])}_{aux_dataset_config['train_stride']}_{aux_dataset_config['observation_days']}_{aux_dataset_config['future_days']}_{aux_dataset_config['normalize']}.pt"
+            aux_trainset_path = f"{cache_dir('_aux_datasets')}/train_{aux_dataset_config['dataset']}_{len(aux_dataset_config['columns'])}_{aux_dataset_config['train_stride']}_{aux_dataset_config['observation_days']}_{aux_dataset_config['future_days']}_{aux_dataset_config['normalize']}.pt"
+            aux_valset_path = f"{cache_dir('_aux_datasets')}/val_{aux_dataset_config['dataset']}_{len(aux_dataset_config['columns'])}_{aux_dataset_config['train_stride']}_{aux_dataset_config['observation_days']}_{aux_dataset_config['future_days']}_{aux_dataset_config['normalize']}.pt"
             if os.path.exists(aux_trainset_path) and os.path.exists(aux_valset_path):
                 aux_trainset = torch.load(aux_trainset_path)
                 aux_valset = torch.load(aux_valset_path)
@@ -700,13 +704,13 @@ class AttackTSInverseWorker(Worker):
 
                 return model_path
 
-            folder_path = "../data/_model_dataset_gradients/"
+            folder_path = str(cache_dir("_model_dataset_gradients")) + "/"
             # TODO: Make the checkpoint path specific to the experiment configuration
             # and victim model weights. For now, assume one fixed setup per dataset.
             model_path = generate_model_path(config, folder_path)
             if os.path.exists(model_path) and config["load_lti_model"]:
                 self._print_batch(f"Loading inversion model from file: {model_path}")
-                inversion_model.load_state_dict(torch.load(model_path))
+                inversion_model.load_state_dict(torch.load(model_path, map_location=config["device"]))
                 self._print_batch(f"Loaded inversion model from file: {model_path}")
             else:
 
@@ -4676,7 +4680,7 @@ def create_gradient_inversion_dataloader(
         if config["dataset"] not in FORECAST_DATASETS or p.requires_grad
     ]
 
-    folder_path = "../data/_model_dataset_gradients/"
+    folder_path = str(cache_dir("_model_dataset_gradients")) + "/"
     task_kind = "forecasting_mse_v1"
     # Path where the dataset will be saved or loaded from
     if config["dataset"] in FORECAST_DATASETS:

@@ -37,6 +37,7 @@ import tempfile
 
 import numpy as np
 import torch
+from ts_inverse.paths import cache_dir
 from torch.utils.data import ConcatDataset, DataLoader, Subset
 
 
@@ -262,7 +263,7 @@ class ETTReconstructionEvaluator:
                 digest.update(chunk)
         self.identity['source_sha256'] = digest.hexdigest()
         self.path = Path(config.get('ts2vec_checkpoint',
-            f"/scratch/ejk5818/ts-inverse/data/_evaluation/ts2vec_{config['dataset']}"))
+            f"{cache_dir('_evaluation')}/ts2vec_{config['dataset']}"))
         if self.use_ts2vec:
             self.encoder = self._load_or_train(self.path, self.arch, self.identity)
             if config.get('eval_ts2vec_per_channel', True):
