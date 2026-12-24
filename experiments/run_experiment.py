@@ -67,7 +67,9 @@ def main():
     if device == "cuda":
         if not torch.cuda.is_available():
             parser.error("CUDA unavailable. Use --device cpu or install a compatible PyTorch build.")
-        torch.set_float32_matmul_precision("high")
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
     data = args.data_dir.expanduser().resolve()
     output = args.output_dir.expanduser().resolve()
     if args.smoke:

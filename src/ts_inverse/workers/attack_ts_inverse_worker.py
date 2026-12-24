@@ -2955,6 +2955,14 @@ class AttackTSInverseWorker(Worker):
                 raise ValueError('fl_poison_optimizer must be sgd or adam.')
             if type(poison_start_round) is not int or poison_start_round < 1:
                 raise ValueError('fl_poison_start_round must be a positive integer (rounds start at 1).')
+            honest_projection_step = config.get('fl_poison_honest_projection_step', False)
+            if type(honest_projection_step) is not bool:
+                raise ValueError('fl_poison_honest_projection_step must be boolean.')
+            honest_anchor_blend = config.get('fl_poison_honest_anchor_blend', 0.0)
+            if (isinstance(honest_anchor_blend, bool) or not isinstance(honest_anchor_blend, (int, float))
+                    or not np.isfinite(honest_anchor_blend) or not 0.0 <= honest_anchor_blend <= 1.0):
+                raise ValueError('fl_poison_honest_anchor_blend must be a finite float in [0, 1].')
+            honest_anchor_blend = float(honest_anchor_blend)
             calibrate = config.get('fl_poison_affine_calibration', False)
             if type(calibrate) is not bool:
                 raise ValueError('fl_poison_affine_calibration must be boolean.')
@@ -2996,6 +3004,8 @@ class AttackTSInverseWorker(Worker):
                           fl_poison_update_fraction=sparse_fraction,
                           fl_poison_benign_remainder=use_benign_remainder,
                           fl_poison_delta_cosine_weight=cosine_weight, fl_poison_delta_l2_weight=l2_weight,
+                          fl_poison_honest_projection_step=honest_projection_step,
+                          fl_poison_honest_anchor_blend=honest_anchor_blend,
                           cosine_penalty_target=('norm_preserving_sgd_direction_correction' if poison_optimizer == 'sgd'
                                                  else 'accumulated_model_delta'),
                           training_stages=[["local_joint_loss_steps", poison_steps]])
@@ -3129,8 +3139,23 @@ class AttackTSInverseWorker(Worker):
                 if [name for name, p in local.named_parameters() if p.requires_grad] != names:
                     raise ValueError('Client trainable parameter ordering differs from global model.')
                 if poison_active and client in malicious_ids:
+                    own_honest_delta = None
+                    if honest_projection_step or honest_anchor_blend > 0:
+                        local.train()
+                        local.zero_grad(set_to_none=True)
+                        honest_loss, _ = forward_loss(local, batch)
+                        if not torch.isfinite(honest_loss):
+                            raise RuntimeError('Non-finite malicious honest-probe forecasting loss.')
+                        honest_loss.backward()
+                        own_honest_delta = {
+                            name: (-lr * p.grad.detach().clone()) if p.grad is not None else torch.zeros_like(p)
+                            for name, p in local.named_parameters() if p.requires_grad
+                        }
+                        local.zero_grad(set_to_none=True)
+                        local.load_state_dict(start, strict=True)
                     local.eval()
-                    projection = dict(local.named_modules())[design['weight_name'].rsplit('.', 1)[0]]
+                    proj_module_name = design['weight_name'].rsplit('.', 1)[0]
+                    projection = dict(local.named_modules())[proj_module_name]
                     remainder_applied = False
 
                     def install_benign_remainder():
@@ -3271,9 +3296,20 @@ class AttackTSInverseWorker(Worker):
                                 print(f'[{aggregation_label} objective gradients] round={round_number + 1} '
                                       f'{step_gradient_diagnostics}', flush=True)
                             if poison_optimizer == 'sgd' and cosine_weight > 0:
+                                if honest_anchor_blend > 0 and own_honest_delta is not None:
+                                    align_reference = [
+                                        ((1.0 - honest_anchor_blend) * previous_benign_delta[name]
+                                         + honest_anchor_blend * own_honest_delta[name])
+                                        if previous_benign_delta is not None else own_honest_delta[name]
+                                        for name, _ in upstream
+                                    ]
+                                elif previous_benign_delta is not None:
+                                    align_reference = [previous_benign_delta[name] for name, _ in upstream]
+                                else:
+                                    align_reference = None
                                 alignment = self._align_sgd_step(
-                                    parameters, [previous_benign_delta[name] for name, _ in upstream],
-                                    poison_lr, cosine_weight) if previous_benign_delta is not None else dict(
+                                    parameters, align_reference,
+                                    poison_lr, cosine_weight) if align_reference is not None else dict(
                                         active=0., cosine_before=None, cosine_after=None,
                                         update_norm_before=None, update_norm_after=None, directional_correction_norm=0.)
                                 delta_diagnostics.update(
@@ -3313,6 +3349,14 @@ class AttackTSInverseWorker(Worker):
                         captured.clear()
                         for name, p in local.named_parameters():
                             p.requires_grad_(flags[name])
+                    if honest_projection_step and own_honest_delta is not None:
+                        with torch.no_grad():
+                            w_key = f'{proj_module_name}.weight'
+                            b_key = f'{proj_module_name}.bias'
+                            if w_key in own_honest_delta:
+                                projection.weight.add_(own_honest_delta[w_key])
+                            if b_key in own_honest_delta and projection.bias is not None:
+                                projection.bias.add_(own_honest_delta[b_key])
                     diagnostics = {key: float(np.mean([step[key] for step in client_joint_steps]))
                                    for key in client_joint_steps[0]}
                     diagnostics.update(client_id=client, forecasting_loss_weight=forecasting_weight,
